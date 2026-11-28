@@ -728,7 +728,7 @@ impl SlackAdapter {
         }
 
         let resp = self
-            .api_post("users.info", serde_json::json!({ "user": user_id }))
+            .api_get("users.info", &[("user", user_id)])
             .await
             .ok()?;
         let user = resp.get("user")?;
@@ -768,7 +768,7 @@ impl SlackAdapter {
         }
 
         let resp = self
-            .api_post("bots.info", serde_json::json!({ "bot": bot_id }))
+            .api_get("bots.info", &[("bot", bot_id)])
             .await
             .inspect_err(|e| {
                 warn!(
