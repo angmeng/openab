@@ -1,6 +1,38 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// JSON-RPC 2.0 request/response id.
+///
+/// Deserialization is untagged and tries the variants in declaration order, so
+/// every non-negative integer (up to `u64::MAX`) lands in `Unsigned` and
+/// `Signed` only ever holds negative values. Do not construct
+/// `Signed(n)` for `n >= 0` by hand: the derived `PartialEq`/`Hash` are
+/// structural, so `Unsigned(5) != Signed(5)`. Compare via [`Self::as_u64`]
+/// when correlating against OpenAB's own `u64` request ids.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    Unsigned(u64),
+    Signed(i64),
+    String(String),
+}
+
+impl JsonRpcId {
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Unsigned(id) => Some(*id),
+            Self::Signed(id) => (*id).try_into().ok(),
+            Self::String(_) => None,
+        }
+    }
+}
+
+impl From<u64> for JsonRpcId {
+    fn from(value: u64) -> Self {
+        Self::Unsigned(value)
+    }
+}
+
 // --- Outgoing ---
 
 #[derive(Debug, Serialize)]
@@ -26,16 +58,37 @@ impl JsonRpcRequest {
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: &'static str,
-    pub id: u64,
+    pub id: JsonRpcId,
     pub result: Value,
 }
 
 impl JsonRpcResponse {
-    pub fn new(id: u64, result: Value) -> Self {
+    pub fn new(id: impl Into<JsonRpcId>, result: Value) -> Self {
         Self {
             jsonrpc: "2.0",
-            id,
+            id: id.into(),
             result,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcErrorResponse {
+    pub jsonrpc: &'static str,
+    pub id: JsonRpcId,
+    pub error: JsonRpcError,
+}
+
+impl JsonRpcErrorResponse {
+    pub fn new(id: impl Into<JsonRpcId>, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id: id.into(),
+            error: JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            },
         }
     }
 }
@@ -44,19 +97,20 @@ impl JsonRpcResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcMessage {
-    pub id: Option<u64>,
+    pub id: Option<JsonRpcId>,
     pub method: Option<String>,
     pub result: Option<Value>,
     pub error: Option<JsonRpcError>,
     pub params: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
     /// Optional structured data from the agent (JSON-RPC `error.data`).
     /// Agents like codex-acp include `{"message": "...", "codex_error_info": "..."}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
@@ -363,6 +417,51 @@ pub enum AcpEvent {
     },
 }
 
+/// True for a `session/update` notification whose `params.sessionId` is not the
+/// string `expected_session_id`. Such frames come from another session of the
+/// same agent process (e.g. Kiro workflow step sessions), or cannot be tied to
+/// the served session: a missing, null or non-string `sessionId` also counts.
+/// Other methods and responses are never foreign.
+pub fn is_foreign_session_update(msg: &JsonRpcMessage, expected_session_id: &str) -> bool {
+    if msg.id.is_some() || msg.method.as_deref() != Some("session/update") {
+        return false;
+    }
+    let session_id = msg
+        .params
+        .as_ref()
+        .and_then(|p| p.get("sessionId"))
+        .and_then(Value::as_str);
+    session_id != Some(expected_session_id)
+}
+
+/// Kiro workflow lifecycle signal relevant to the served (parent) session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowSignal {
+    RunStart { workflow_id: String },
+    RunComplete { workflow_id: String },
+}
+
+/// Classify `_kiro/workflow/run_start` (only when its `parentSessionId` is
+/// `parent_session_id`) and `_kiro/workflow/run_complete` notifications.
+pub fn classify_workflow_signal(
+    msg: &JsonRpcMessage,
+    parent_session_id: &str,
+) -> Option<WorkflowSignal> {
+    if msg.id.is_some() {
+        return None;
+    }
+    let params = msg.params.as_ref()?;
+    let workflow_id = params.get("workflowId")?.as_str()?.to_string();
+    match msg.method.as_deref()? {
+        "_kiro/workflow/run_start" => {
+            let parent = params.get("parentSessionId")?.as_str()?;
+            (parent == parent_session_id).then_some(WorkflowSignal::RunStart { workflow_id })
+        }
+        "_kiro/workflow/run_complete" => Some(WorkflowSignal::RunComplete { workflow_id }),
+        _ => None,
+    }
+}
+
 pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
     let params = msg.params.as_ref()?;
     let update = params.get("update")?;
@@ -442,6 +541,91 @@ pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn msg(v: Value) -> JsonRpcMessage {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn chunk(session_id: Option<&str>, text: &str) -> JsonRpcMessage {
+        let mut params = json!({"update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text}}});
+        if let Some(sid) = session_id {
+            params["sessionId"] = json!(sid);
+        }
+        msg(json!({"jsonrpc": "2.0", "method": "session/update", "params": params}))
+    }
+
+    #[test]
+    fn foreign_session_update_detection() {
+        assert!(!is_foreign_session_update(&chunk(Some("p"), "x"), "p"));
+        assert!(is_foreign_session_update(&chunk(Some("step"), "x"), "p"));
+        // A frame that cannot be tied to the parent session is not parent traffic.
+        assert!(is_foreign_session_update(&chunk(None, "x"), "p"));
+        let null_id = msg(json!({"method": "session/update",
+            "params": {"sessionId": null, "update": {}}}));
+        assert!(is_foreign_session_update(&null_id, "p"));
+        let numeric_id = msg(json!({"method": "session/update",
+            "params": {"sessionId": 7, "update": {}}}));
+        assert!(is_foreign_session_update(&numeric_id, "p"));
+        let no_params = msg(json!({"method": "session/update"}));
+        assert!(is_foreign_session_update(&no_params, "p"));
+        let other_method = msg(json!({"method": "_kiro/other",
+            "params": {"sessionId": "step"}}));
+        assert!(!is_foreign_session_update(&other_method, "p"));
+        let response = msg(json!({"id": 3, "result": {"sessionId": "step"}}));
+        assert!(!is_foreign_session_update(&response, "p"));
+    }
+
+    #[test]
+    fn workflow_signal_classification() {
+        let start = msg(
+            json!({"jsonrpc": "2.0", "method": "_kiro/workflow/run_start",
+            "params": {"workflowId": "wf_1", "workflowName": "w", "parentSessionId": "p"}}),
+        );
+        assert_eq!(
+            classify_workflow_signal(&start, "p"),
+            Some(WorkflowSignal::RunStart {
+                workflow_id: "wf_1".into()
+            })
+        );
+        assert_eq!(classify_workflow_signal(&start, "other"), None);
+        let done = msg(json!({"method": "_kiro/workflow/run_complete",
+            "params": {"workflowId": "wf_1", "status": "completed"}}));
+        assert_eq!(
+            classify_workflow_signal(&done, "p"),
+            Some(WorkflowSignal::RunComplete {
+                workflow_id: "wf_1".into()
+            })
+        );
+        let unrelated = msg(json!({"method": "_kiro/workflow/node_start",
+            "params": {"workflowId": "wf_1"}}));
+        assert_eq!(classify_workflow_signal(&unrelated, "p"), None);
+    }
+
+    #[test]
+    fn json_rpc_ids_preserve_all_supported_integer_ranges() {
+        for value in [0, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
+            let message: JsonRpcMessage = serde_json::from_value(json!({ "id": value })).unwrap();
+            let id = message.id.unwrap();
+
+            assert_eq!(id.as_u64(), Some(value));
+            assert_eq!(serde_json::to_value(&id).unwrap(), json!(value));
+            assert_eq!(JsonRpcId::from(value).as_u64(), Some(value));
+        }
+
+        for value in [-1, i64::MIN] {
+            let message: JsonRpcMessage = serde_json::from_value(json!({ "id": value })).unwrap();
+            let id = message.id.unwrap();
+
+            assert_eq!(id.as_u64(), None);
+            assert_eq!(serde_json::to_value(id).unwrap(), json!(value));
+        }
+
+        let message: JsonRpcMessage =
+            serde_json::from_value(json!({ "id": "agent-request" })).unwrap();
+        assert_eq!(message.id.unwrap().as_u64(), None);
+        assert!(serde_json::from_value::<JsonRpcMessage>(json!({ "id": 1.5 })).is_err());
+    }
 
     #[test]
     fn parse_standard_config_options() {

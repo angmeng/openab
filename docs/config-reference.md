@@ -338,6 +338,7 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 | `working_dir` | string | `$HOME` | Working directory for the agent process. Optional — defaults to container's `$HOME`. |
 | `env` | map | `{}` | Extra environment variables (e.g. `{ OPENAI_API_KEY = "${OPENAI_API_KEY}" }`). |
 | `inherit_env` | string[] | `[]` | Env var names to inherit from the OAB process (e.g. vars injected via K8s `envFrom`). Keys in `env` take precedence. |
+| `session_new_meta` | table | none | Optional `_meta` object sent verbatim in every `session/new` request. For Kiro workflows: `{ kiro = { settings = { workflows = { enabled = true } } } }`. Enabling workflows also turns on the step-session frame filter and the late-output relay (see [kiro-v3.md](kiro-v3.md)). Must be a table. |
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
 
@@ -429,6 +430,9 @@ Session pool settings for managing concurrent agent sessions.
 | `session_ttl_hours` | u64 | `4` | Session time-to-live in hours. Idle sessions are reclaimed after this period. The example config uses `24`. |
 | `hung_grace_secs` | u64 | `120` | Grace period after `prompt_hard_timeout_secs` before a session stuck with its connection mutex held (in-flight prompt) is force-evicted from the pool. Eviction threshold: `prompt_hard_timeout_secs + hung_grace_secs`. |
 | `default_config_options` | map | `{}` | Config options to set automatically after session creation. Keys are config option IDs (e.g. `mode`, `model`), values are the desired values (e.g. `bypass`, `swe-1-6`). Sent via ACP `session/set_config_option` after each `session/new`. |
+| `strict_default_config_options` | bool | `false` | When `true`, session creation fails if the agent's `session/set_config_option` response reports a `currentValue` different from the requested value (an alias given as the option's display name is accepted), or if the call errors. Responses without that option are accepted. Recommended for kiro-cli v3, which answers success for an unknown agent. Not applied when a session is resumed via `session/load`. |
+| `workflow_tail_quiet_secs` | u64 | `20` | Only with Kiro workflows enabled in `[agent].session_new_meta`. Seconds without agent output after which buffered late workflow text is posted to the thread. Must be `> 0` unless `workflow_tail_max_secs = 0`. |
+| `workflow_tail_max_secs` | u64 | `900` | Only with Kiro workflows enabled. Hard cap (seconds from the prompt response) on relaying late workflow output. `0` disables the relay. |
 
 **Example** — force Devin to bypass mode and use a specific model:
 
@@ -786,16 +790,16 @@ usercron_path = "cronjob.toml"               # relative to $HOME/.openab/, or ab
 [[cron.jobs]]
 enabled = true                               # optional, default: true
 schedule = "0 9 * * 1-5"                    # cron expression (5-field POSIX)
-channel = "123456789"                        # target channel/thread ID
+channel = "123456789012345678"               # target channel/thread ID
 message = "summarize yesterday's merged PRs" # message sent to agent
 platform = "discord"                         # optional, default: "discord"
 sender_name = "DailyOps"                     # optional, default: "openab-cron"
 timezone = "America/New_York"                # optional, default: "UTC"
-thread_id = ""                               # optional, post to existing thread
+# thread_id = "234567890123456789"           # optional, post to existing thread (omit for a new thread per run)
 
 [[cron.jobs]]
 schedule = "0 0 * * 0"
-channel = "123456789"
+channel = "123456789012345678"
 message = "generate weekly status report"
 platform = "discord"
 timezone = "UTC"
@@ -819,17 +823,17 @@ timezone = "UTC"
 | `platform` | string | `"discord"` | Target platform (`"discord"` or `"slack"`). |
 | `sender_name` | string | `"openab-cron"` | Sender attribution shown in the prompt context. |
 | `timezone` | string | `"UTC"` | IANA timezone for schedule evaluation (e.g. `"America/New_York"`, `"Europe/Berlin"`). |
-| `thread_id` | string | `""` | Optional thread ID to post into an existing thread. |
+| `thread_id` | string | — (unset) | Optional thread ID to post into an existing thread. Omit the field for a new thread per run, unless a usercron `id` pins the job to its first thread. See [Thread Behavior](cronjob.md#thread-behavior). |
 
 The external `cronjob.toml` uses `[[jobs]]` (same fields). See [Usercron docs](cronjob.md#usercron--hot-reload-with-cronjobtoml) for details.
 
 ### Usercron-only `[[jobs]]` fields
 
-These fields are valid only in the external usercron file, for example `$HOME/.openab/cronjob.toml`. They are rejected in baseline `[[cron.jobs]]` because OpenAB only writes state back to the user-managed cron file.
+These fields only take effect in the external usercron file, for example `$HOME/.openab/cronjob.toml`. `disable_on_success` is rejected in baseline `[[cron.jobs]]`; the others, including `id`, are parsed but ignored there, because OpenAB only writes state back to the user-managed cron file.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `id` | string | *required with `disable_on_success`* | Stable job ID used when the scheduler writes `enabled = false` or `thread_id` back to `cronjob.toml`. |
+| `id` | string | *required with `disable_on_success`* | Unique job ID that enables scheduler writeback of `enabled`/`thread_id` to `cronjob.toml`. See [Thread Behavior](cronjob.md#thread-behavior). |
 | `disable_on_success` | string | — | Command to run before sending the scheduled prompt. |
 | `disable_on_success_match` | string | *required with `disable_on_success`* | Marker that must appear in stdout or stderr, in addition to exit code `0`, before the job is considered complete. |
 | `disable_on_success_timeout_secs` | integer | `60` | Timeout for the completion check command. |

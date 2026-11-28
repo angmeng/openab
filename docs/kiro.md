@@ -10,6 +10,10 @@ The default `Dockerfile` bundles both `openab` and `kiro-cli`:
 docker build -t openab:latest .
 ```
 
+The image bundles kiro-cli 3.x, pinned by `KIRO_CLI_VERSION` in the Dockerfile. `kiro-cli acp` picks the v3 engine by default, but stays on v2 when a v2-only flag such as `--trust-all-tools` is passed. The image default (`kiro-cli acp --trust-all-tools`) therefore keeps running the v2 engine. If you override `[agent] args` without a v2-only flag, add `--agent-engine=v2` to stay on v2, or follow [kiro-v3.md](kiro-v3.md) to move to v3.
+
+A persisted `acp.agentEngine` setting (from `kiro-cli settings`) takes precedence over the v2-only flag rule. With `acp.agentEngine = "v3"`, the image default fails at startup with `the following arguments are not supported with --agent-engine=v3: --trust-all-tools`. Remove the setting or set it to `v2`. `kiro-cli acp` does not read `chat.agentEngine`.
+
 ## Helm Install
 
 ```bash
@@ -41,6 +45,8 @@ To override a single agent's image instead of the global tag:
 
 > ⚠️ There is no `latest` tag. Use `beta` or `stable`, or pin to an exact version.
 
+> Using kiro-cli 3.x (`--agent-engine=v3`) or Kiro workflows? See [kiro-v3.md](kiro-v3.md).
+
 ## Manual config.toml
 
 ```toml
@@ -54,6 +60,8 @@ To override a single agent's image instead of the global tag:
 ### Recommended: API Key (No Login Required)
 
 Kiro CLI supports API key authentication via the `KIRO_API_KEY` environment variable. This is the **recommended** approach — it requires no manual OAuth login and is fully managed by AWS Secrets Manager.
+
+If MCP servers or web tools are disabled with this setup, see [Known issue: MCP and web tools disabled with `KIRO_API_KEY`](#known-issue-mcp-and-web-tools-disabled-with-kiro_api_key).
 
 #### Setup Steps
 
@@ -141,6 +149,40 @@ sequenceDiagram
 
 This makes the entire Kiro deployment **zero-touch** — fully automated with no login step required.
 
+#### Known issue: MCP and web tools disabled with `KIRO_API_KEY`
+
+> **Temporary note.** Remove this section once the upstream bug is fixed and a fixed Kiro CLI version has been tested.
+
+An upstream Kiro bug ([kirodotdev/Kiro#11777](https://github.com/kirodotdev/Kiro/issues/11777), reproduced on Kiro CLI 2.33.1) can leave an API-key-authenticated agent where chat works but MCP servers and web tools are unavailable. A successful `kiro-cli whoami` or a normal chat reply does not prove that MCP loaded. Typical symptoms in the Kiro logs:
+
+```text
+GetProfile failed on all endpoints for API key
+Failed to get governance config from API — MCP disabled, web tools disabled
+```
+
+ACP may also emit `_kiro.dev/mcp/governance_disabled` with `apiFailure: true`.
+
+**Workaround (tested): GitHub OAuth login instead of the API key**
+
+1. Inside the persistent agent home, as the agent user, log in without the API key in the environment and select **Use with GitHub** in the menu:
+
+   ```bash
+   env -u KIRO_API_KEY kiro-cli login --use-device-flow
+   ```
+
+2. Confirm the login method (not just the email):
+
+   ```bash
+   env -u KIRO_API_KEY kiro-cli whoami   # expect "Logged in with GitHub"
+   ```
+
+3. Stop passing `KIRO_API_KEY` to the agent subprocess: remove it from `[agent].env` (and from `inherit_env` or any wrapper that re-adds it). Unsetting it only in the login shell is not enough if OpenAB injects it again when spawning Kiro. If `config.toml` is generated, fix the generator too. For Helm installs, also remove the `KIRO_API_KEY` entry from `agents.<name>.secretEnv`, so the key is no longer injected into the container environment. The agent subprocess only receives it if `[agent].env` or `inherit_env` lists it, so make sure neither does.
+4. Make sure `~/.kiro/` and `~/.local/share/kiro-cli/` are persisted (see [Persisted Paths](#persisted-paths-pvc)).
+5. Restart OpenAB and start a fresh session so no API-key-authenticated Kiro process is reused.
+6. Verify that MCP servers initialize and that a real read-only tool call succeeds.
+
+When reporting this issue, include the image tag or digest and `kiro-cli --version`. Floating `nightly` tags follow the latest upstream CLI, so behavior can change without any OpenAB config change. See [#1576](https://github.com/openabdev/openab/issues/1576).
+
 ### Alternative: OAuth Device Flow (Legacy)
 
 If you cannot use an API key, Kiro CLI falls back to the OAuth device code flow. The PVC persists tokens across pod restarts.
@@ -154,6 +196,8 @@ Follow the device code flow in your browser, then restart the pod:
 ```bash
 kubectl rollout restart deployment/openab-kiro
 ```
+
+If replies fail with `The monthly usage limit has been reached` after upgrading from an image with kiro-cli 2.x, the stored token may still be the one 2.x created. Run the login command above again and restart the pod. See [#1615](https://github.com/openabdev/openab/issues/1615).
 
 ### Persisted Paths (PVC)
 

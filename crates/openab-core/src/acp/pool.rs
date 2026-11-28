@@ -73,8 +73,10 @@ struct PoolState {
     /// Serializes create/resume work per thread so rapid same-thread requests
     /// cannot race each other into duplicate `session/load` attempts.
     creating: HashMap<String, Arc<Mutex<()>>>,
-    /// Per-session working directory overrides (from control directives).
-    /// thread_key → canonical workspace path.
+    /// Per-thread `[[ws:...]]` workspace: thread_key → canonical workspace path.
+    /// It belongs to the thread, not to one ACP session: it survives suspend/resume and hung or
+    /// idle eviction (ADR control-directives §3.1), and outranks a new `[[ws:...]]` in
+    /// `get_or_create`. Only [`SessionPool::reset_session`] (`/reset`) forgets it.
     session_workdirs: HashMap<String, String>,
     /// Wall-clock epoch (secs) a thread's session was last persisted/active.
     /// Drives the TTL resume gate so a stale session is never resurrected.
@@ -96,6 +98,8 @@ pub struct SessionPool {
     /// Sidecar file holding `thread_seen.json` (thread_key → last-seen epoch).
     seen_path: PathBuf,
     default_config_options: HashMap<String, String>,
+    /// Fail session creation when a default config option is not applied.
+    strict_default_config_options: bool,
     #[cfg(feature = "acp-mcp")]
     session_registrar: Option<Arc<dyn crate::acp_mcp::SessionTokenRegistrar>>,
     #[cfg(feature = "acp-mcp")]
@@ -197,12 +201,34 @@ async fn setup_facade_session(
     }
 }
 
-/// Remove every non-`active` pool entry for `key`.
+/// Fork: merge the team system-prompt append into upstream's `[agent].session_new_meta`.
+/// claude-agent-acp reads `_meta.systemPrompt.append`. Configured meta keys win except
+/// `systemPrompt.append`, which the team prompt sets when present.
+pub(crate) fn merge_team_prompt_meta(
+    configured: Option<&serde_json::Value>,
+    team_prompt: Option<&str>,
+) -> Option<serde_json::Value> {
+    let Some(append) = team_prompt.filter(|s| !s.trim().is_empty()) else {
+        return configured.cloned();
+    };
+    let mut meta = match configured {
+        Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m.clone()),
+        _ => serde_json::json!({}),
+    };
+    if !meta.get("systemPrompt").map_or(false, |v| v.is_object()) {
+        meta["systemPrompt"] = serde_json::json!({});
+    }
+    meta["systemPrompt"]["append"] = serde_json::Value::String(append.to_string());
+    Some(meta)
+}
+
+/// Remove every non-`active` pool entry for `key`, except its creating gate and its workspace.
 ///
-/// The single implementation for both hung eviction and [`SessionPool::reset_session`]; the latter
-/// removes `active` itself and then calls this. It used to be a second copy of the same list, which
-/// is how the two could drift — and the line most likely to be lost from a copy is the one below
-/// about the creating gate, because it says *not* to remove something.
+/// The single implementation for hung eviction, [`SessionPool::discard_session`] and (through
+/// [`purge_for_reset`]) [`SessionPool::reset_session`]; the latter two remove `active` themselves.
+/// It used to be a second copy of the same list, which is how reset and eviction could drift — and
+/// the lines most likely to be lost from a copy are the ones below, because they say *not* to
+/// remove something.
 ///
 /// Hung eviction must NOT leave the session resumable: the old streaming task still holds an Arc
 /// clone of the connection, so the agent process may be alive and mid-turn. If the session id
@@ -218,6 +244,14 @@ fn purge_session_entries(state: &mut PoolState, key: &str) {
     // state. Removing it while a holder still owns the old gate Arc would let
     // a concurrent get_or_create mint a fresh gate and run two creations for
     // the same key.
+    //
+    // Do NOT remove `session_workdirs` either: the workspace belongs to the thread (see the field
+    // doc). Without it the replacement session starts in the default `working_dir`.
+}
+
+/// [`purge_session_entries`], plus the thread's workspace: the `/reset` path.
+fn purge_for_reset(state: &mut PoolState, key: &str) {
+    purge_session_entries(state, key);
     state.session_workdirs.remove(key);
     state.last_seen.remove(key);
 }
@@ -322,6 +356,25 @@ impl SessionPool {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join(".openab");
+        Self::new_in(
+            config,
+            max_sessions,
+            hung_threshold_secs,
+            ttl_hours,
+            default_config_options,
+            openab_dir,
+        )
+    }
+
+    /// [`Self::new`] with the `thread_map.json` / `session_meta.json` directory given explicitly.
+    fn new_in(
+        config: AgentConfig,
+        max_sessions: usize,
+        hung_threshold_secs: u64,
+        ttl_hours: u64,
+        default_config_options: HashMap<String, String>,
+        openab_dir: PathBuf,
+    ) -> Self {
         let _ = std::fs::create_dir_all(&openab_dir);
         let mapping_path = openab_dir.join("thread_map.json");
         let meta_path = openab_dir.join("session_meta.json");
@@ -351,6 +404,7 @@ impl SessionPool {
             ttl_secs: ttl_hours.saturating_mul(3600),
             seen_path,
             default_config_options,
+            strict_default_config_options: false,
             #[cfg(feature = "acp-mcp")]
             session_registrar: None,
             #[cfg(feature = "acp-mcp")]
@@ -380,6 +434,18 @@ impl SessionPool {
         {
             warn!(path = %self.seen_path.display(), error = %e, "failed to persist last-seen map");
         }
+    }
+
+    /// Verify `default_config_options` after `session/set_config_option`
+    /// (`[pool] strict_default_config_options`). Default: off.
+    pub fn with_strict_default_config_options(mut self, strict: bool) -> Self {
+        self.strict_default_config_options = strict;
+        self
+    }
+
+    /// True when `[agent].session_new_meta` enables Kiro workflows.
+    pub fn workflows_enabled(&self) -> bool {
+        crate::config::meta_enables_workflows(self.config.session_new_meta.as_ref())
     }
 
     /// Wire the facade session-token registrar + facade URL, set by the root
@@ -559,6 +625,13 @@ impl SessionPool {
         };
 
         let effective_workdir = if let Some(stored) = stored_workdir {
+            if working_dir_override.is_some_and(|wd| wd != stored) {
+                // A fresh session after an eviction rebuild: the thread already has a workspace.
+                warn!(
+                    thread_id = %crate::redact::redact_session_ids(thread_id),
+                    "ignoring [[ws:]] directive: the thread keeps its stored workspace until /reset"
+                );
+            }
             stored
         } else if let Some(wd) = working_dir_override {
             wd.to_string()
@@ -677,11 +750,12 @@ impl SessionPool {
         }
 
         if !resumed {
-            // Team-wide system-prompt injection. Read a synced rule file (path
+            // Team-wide system-prompt injection (fork). Read a synced rule file (path
             // overridable via OPENAB_TEAM_SYSTEM_PROMPT_FILE, default
             // ~/.openab/team-system-prompt.md — same convention as known-bots.md) and
-            // append it on top of the claude_code preset via session/new _meta.
-            // Fail-open: missing or empty file -> None -> agent uses cwd CLAUDE.md only.
+            // append it on top of the claude_code preset via session/new _meta
+            // `systemPrompt.append`, merged into upstream's `[agent].session_new_meta`.
+            // Fail-open: missing or empty file -> no append -> agent uses cwd CLAUDE.md only.
             let team_prompt = {
                 let path = std::env::var("OPENAB_TEAM_SYSTEM_PROMPT_FILE")
                     .unwrap_or_else(|_| "~/.openab/team-system-prompt.md".to_string());
@@ -695,14 +769,39 @@ impl SessionPool {
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .filter(|s| !s.trim().is_empty())
             };
+            let session_meta =
+                merge_team_prompt_meta(self.config.session_new_meta.as_ref(), team_prompt.as_deref());
             new_conn
-                .session_new(&effective_workdir, team_prompt.as_deref())
+                .session_new_with_meta(&effective_workdir, session_meta.as_ref())
                 .await?;
 
             // Apply default config options (e.g. mode=bypass, model=swe-1-6)
             for (config_id, value) in &self.default_config_options {
-                if let Err(e) = new_conn.set_config_option(config_id, value).await {
-                    warn!(config_id, value, error = %e, "failed to set default config option");
+                let result = if self.strict_default_config_options {
+                    // No slash-command fallback: only a value the agent
+                    // reports counts as applied.
+                    new_conn.set_config_option_reported(config_id, value).await
+                } else {
+                    new_conn.set_config_option(config_id, value).await
+                };
+                match result {
+                    Ok(opts) => {
+                        if self.strict_default_config_options {
+                            // Returning drops `new_conn`, which kills the agent process group.
+                            super::connection::verify_config_option_applied(
+                                &opts, config_id, value,
+                            )
+                            .map_err(|msg| anyhow!(msg))?;
+                        }
+                    }
+                    Err(e) => {
+                        if self.strict_default_config_options {
+                            return Err(anyhow!(
+                                "failed to set default config option `{config_id}`: {e}"
+                            ));
+                        }
+                        warn!(config_id, value, error = %e, "failed to set default config option");
+                    }
                 }
             }
 
@@ -922,10 +1021,36 @@ impl SessionPool {
     }
 
     /// Reset a session: cancel any in-flight operation, remove the active connection,
-    /// and clear all suspended state. The ACP process will be killed once the last
-    /// Arc reference is dropped (after streaming finishes). The next message will
-    /// trigger a fresh `get_or_create` with a new ACP session.
+    /// and clear all suspended state and the thread's workspace. The ACP process will be
+    /// killed once the last Arc reference is dropped (after streaming finishes). The next
+    /// message will trigger a fresh `get_or_create` with a new ACP session.
     pub async fn reset_session(&self, thread_id: &str) -> Result<()> {
+        if self.tear_down(thread_id, "reset", purge_for_reset).await? {
+            info!(thread_id = %crate::redact::redact_session_ids(thread_id), "session reset");
+            Ok(())
+        } else {
+            Err(anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id)))
+        }
+    }
+
+    /// Tear down a session the current turn just created, for the directive rollback in
+    /// `dispatch_batch`. Unlike [`Self::reset_session`] it keeps the thread's workspace: on that
+    /// path `get_or_create` got no override, so any stored workspace predates this turn.
+    pub async fn discard_session(&self, thread_id: &str) -> Result<()> {
+        self.tear_down(thread_id, "discard", purge_session_entries)
+            .await?;
+        Ok(())
+    }
+
+    /// Cancel any in-flight turn, drop the active connection, `purge` the rest, and persist.
+    /// `op` names the caller in the log. Returns whether the thread had anything to tear down: a
+    /// connection, a resumable session id, or a workspace.
+    async fn tear_down(
+        &self,
+        thread_id: &str,
+        op: &'static str,
+        purge: fn(&mut PoolState, &str),
+    ) -> Result<bool> {
         // Send session/cancel via the lock-free stdin handle first.
         // This stops in-flight streaming even while with_connection() holds the
         // connection mutex, so the old process finishes promptly.
@@ -938,8 +1063,8 @@ impl SessionPool {
                 "method": "session/cancel",
                 "params": {"sessionId": session_id}
             }))?;
-            tracing::info!(session_id = %crate::redact::redact_session_ids(&session_id), "reset: sending session/cancel");
-            // Bound the cancel write: if the child's stdin is the thing that's
+            tracing::info!(session_id = %crate::redact::redact_session_ids(&session_id), "{op}: sending session/cancel");
+            // Bound the cancel write (fork): if the child's stdin is the thing that's
             // wedged (pipe buffer full, agent not draining), this write would
             // block forever and turn reset into a hang. Cancel is best-effort;
             // the state cleanup below is the actual recovery.
@@ -956,31 +1081,31 @@ impl SessionPool {
             {
                 warn!(
                     session_id = %crate::redact::redact_session_ids(&session_id),
-                    "reset: session/cancel write timed out; proceeding with state cleanup"
+                    "{op}: session/cancel write timed out; proceeding with state cleanup"
                 );
             }
         }
 
         let mut state = self.state.write().await;
-        let had_active = state.active.remove(thread_id).is_some();
-        // Everything else a reset clears is exactly what hung eviction clears, including the rule
-        // that the creating gate survives. Call the one implementation rather than keeping a second
-        // copy of the list: the copies are what let the two drift, and the gate rule is precisely
-        // the kind of line that gets dropped from a duplicate without anyone noticing.
-        purge_session_entries(&mut state, thread_id);
-        // Resetting a hung session drops the map's Arc but not the one the stuck task holds, so the
-        // guard cannot revoke — do it synchronously here too (F3).
+        // Read before `purge`: a thread with no connection can still hold a resumable session id
+        // or a workspace (all that is left after a hung eviction), and clearing those is a reset.
+        let had_state = state.active.contains_key(thread_id)
+            || state.suspended.contains_key(thread_id)
+            || state.persisted.contains_key(thread_id)
+            || state.session_workdirs.contains_key(thread_id);
+        state.active.remove(thread_id);
+        // `purge` is `purge_session_entries` or a wrapper around it, never a second copy of the
+        // list: the copies are what let reset and hung eviction drift, and the creating-gate rule
+        // is precisely the kind of line that gets dropped from a duplicate without anyone noticing.
+        purge(&mut state, thread_id);
+        // Tearing down a hung session drops the map's Arc but not the one the stuck task holds, so
+        // the guard cannot revoke — do it synchronously here too (F3).
         #[cfg(feature = "acp-mcp")]
         revoke_facade_token_for_key(&mut state, thread_id, self.session_registrar.as_ref());
         self.save_mapping(&state.persisted);
         self.save_seen(&state.last_seen);
         self.save_meta(&state.session_workdirs);
-        if had_active {
-            info!(thread_id = %crate::redact::redact_session_ids(thread_id), "session reset");
-            Ok(())
-        } else {
-            Err(anyhow!("no session for thread {}", crate::redact::redact_session_ids(thread_id)))
-        }
+        Ok(had_state)
     }
 
     pub async fn cleanup_idle(&self, ttl_secs: u64) {
@@ -1144,9 +1269,9 @@ impl SessionPool {
                     state.persisted.insert(key.clone(), sid.clone());
                     state.suspended.insert(key, sid);
                 } else {
+                    // Not resumable, but the workspace stays with the thread.
                     state.persisted.remove(&key);
                     state.last_seen.remove(&key);
-                    state.session_workdirs.remove(&key);
                 }
             }
         }
@@ -1533,7 +1658,24 @@ mod tests {
     }
 
     #[test]
-    fn purge_session_entries_drops_all_entries_for_evicted_key_only() {
+    fn merge_team_prompt_meta_combines_configured_meta_and_team_prompt() {
+        use serde_json::json;
+        assert_eq!(crate::acp::pool::merge_team_prompt_meta(None, None), None);
+        assert_eq!(crate::acp::pool::merge_team_prompt_meta(None, Some("  ")), None);
+        assert_eq!(
+            crate::acp::pool::merge_team_prompt_meta(None, Some("rules")),
+            Some(json!({"systemPrompt": {"append": "rules"}}))
+        );
+        let cfg = json!({"kiro": {"settings": {}}, "systemPrompt": {"preset": "x"}});
+        assert_eq!(crate::acp::pool::merge_team_prompt_meta(Some(&cfg), None), Some(cfg.clone()));
+        assert_eq!(
+            crate::acp::pool::merge_team_prompt_meta(Some(&cfg), Some("rules")),
+            Some(json!({"kiro": {"settings": {}}, "systemPrompt": {"preset": "x", "append": "rules"}}))
+        );
+    }
+
+    #[test]
+    fn purge_session_entries_drops_resumable_state_for_evicted_key_only() {
         let mut state = PoolState {
             active: HashMap::new(),
             cancel_handles: HashMap::new(),
@@ -1565,7 +1707,12 @@ mod tests {
         assert!(!state.pgids.contains_key("hung"));
         assert!(!state.suspended.contains_key("hung"));
         assert!(!state.persisted.contains_key("hung"));
-        assert!(!state.session_workdirs.contains_key("hung"));
+        // The workspace belongs to the thread, not the evicted session: the replacement session
+        // must land back in it (#1556).
+        assert_eq!(
+            state.session_workdirs.get("hung").map(String::as_str),
+            Some("/tmp/ws")
+        );
         // The creating gate is concurrency control, not session state: it must
         // survive so an in-flight get_or_create holder stays serialized.
         assert!(state.creating.contains_key("hung"));
@@ -1580,6 +1727,100 @@ mod tests {
             Some(&"session-other".to_string())
         );
         assert!(state.activity.contains_key("other"));
+    }
+
+    /// A pool whose `thread_map.json` / `session_meta.json` live in `dir`, with these
+    /// `(thread, workspace)` pairs already stored and no session for any of them.
+    async fn pool_with_workspaces(
+        dir: &std::path::Path,
+        workspaces: &[(&str, &str)],
+    ) -> super::SessionPool {
+        let pool = super::SessionPool::new_in(
+            crate::config::AgentConfig::default(),
+            1,
+            60,
+            0,
+            HashMap::new(),
+            dir.to_path_buf(),
+        );
+        pool.state.write().await.session_workdirs = workspaces
+            .iter()
+            .map(|(thread, ws)| (thread.to_string(), ws.to_string()))
+            .collect();
+        pool
+    }
+
+    fn workspaces_on_disk(dir: &std::path::Path) -> HashMap<String, String> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("session_meta.json")).unwrap())
+            .unwrap()
+    }
+
+    /// After a hung eviction the thread keeps its workspace but has no session, so the next
+    /// message builds a fresh one. If that message carries a `[[ws:...]]` that fails to resolve,
+    /// `dispatch_batch` rolls the fresh session back. The rollback must not take the thread's
+    /// workspace with it, or every later message lands in the default `working_dir` again.
+    #[tokio::test]
+    async fn discard_session_keeps_the_thread_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool =
+            pool_with_workspaces(dir.path(), &[("thread", "/ws"), ("other", "/other")]).await;
+
+        let _ = pool.discard_session("thread").await;
+
+        let expected = HashMap::from([
+            ("thread".to_string(), "/ws".to_string()),
+            ("other".to_string(), "/other".to_string()),
+        ]);
+        assert_eq!(pool.state.read().await.session_workdirs, expected);
+        assert_eq!(workspaces_on_disk(dir.path()), expected);
+    }
+
+    /// `/reset` is how a thread gets a different workspace: a stored workspace outranks a new
+    /// `[[ws:...]]`, so reset must forget it — for the reset thread only.
+    #[tokio::test]
+    async fn reset_session_forgets_the_workspace_of_the_reset_thread_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool =
+            pool_with_workspaces(dir.path(), &[("thread", "/ws"), ("other", "/other")]).await;
+
+        // "thread" has only a workspace, as it does after a hung eviction. The reset clears it, so
+        // it must not come back as "no session": the `/reset` handlers turn that into
+        // "No active session to reset" on the very step `docs/workspaces.md` tells the user to take.
+        assert!(pool.reset_session("thread").await.is_ok());
+
+        let expected = HashMap::from([("other".to_string(), "/other".to_string())]);
+        assert_eq!(pool.state.read().await.session_workdirs, expected);
+        assert_eq!(workspaces_on_disk(dir.path()), expected);
+    }
+
+    /// An idle-evicted thread has no connection either, only a resumable session id. `/reset`
+    /// clears that id, so it is a successful reset too.
+    #[tokio::test]
+    async fn reset_session_succeeds_for_a_thread_that_only_has_a_resumable_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_workspaces(dir.path(), &[]).await;
+        {
+            let mut state = pool.state.write().await;
+            state
+                .suspended
+                .insert("suspended".to_string(), "session-1".to_string());
+            state
+                .persisted
+                .insert("persisted".to_string(), "session-2".to_string());
+        }
+
+        assert!(pool.reset_session("suspended").await.is_ok());
+        assert!(pool.reset_session("persisted").await.is_ok());
+    }
+
+    /// A thread the pool holds nothing for has nothing to reset, and the `/reset` handlers rely
+    /// on the error to say so.
+    #[tokio::test]
+    async fn reset_session_fails_for_a_thread_with_no_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_workspaces(dir.path(), &[("other", "/other")]).await;
+
+        assert!(pool.reset_session("thread").await.is_err());
     }
 
     #[test]
@@ -1605,5 +1846,174 @@ mod tests {
             roundtrip.get("suspended-thread"),
             Some(&"session-suspended".to_string())
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod config_option_tests {
+    use super::SessionPool;
+    use crate::acp::connection::mock_agent;
+    use crate::config::AgentConfig;
+    use std::collections::HashMap;
+
+    fn pool(
+        dir: &std::path::Path,
+        set_cfg_reply: &str,
+        require_meta: bool,
+        meta: Option<serde_json::Value>,
+        strict: bool,
+    ) -> SessionPool {
+        pool_with_prompt(dir, set_cfg_reply, require_meta, meta, strict, false)
+    }
+
+    fn pool_with_prompt(
+        dir: &std::path::Path,
+        set_cfg_reply: &str,
+        require_meta: bool,
+        meta: Option<serde_json::Value>,
+        strict: bool,
+        prompt_ok: bool,
+    ) -> SessionPool {
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(mock_agent::script_with_prompt(
+                set_cfg_reply,
+                require_meta,
+                prompt_ok,
+            )),
+            working_dir: "/tmp".into(),
+            env: HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: meta,
+        };
+        SessionPool::new_in(
+            agent,
+            1,
+            60,
+            0,
+            HashMap::from([("mode".to_string(), "e2e".to_string())]),
+            dir.to_path_buf(),
+        )
+        .with_strict_default_config_options(strict)
+    }
+
+    #[tokio::test]
+    async fn mismatch_is_ignored_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pool(
+            dir.path(),
+            &mock_agent::mode_reply("vibe"),
+            false,
+            None,
+            false,
+        );
+        assert!(p.get_or_create("t", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn strict_mismatch_fails_session_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pool(
+            dir.path(),
+            &mock_agent::mode_reply("vibe"),
+            false,
+            None,
+            true,
+        );
+        let err = p.get_or_create("t", None).await.unwrap_err().to_string();
+        assert!(err.contains("was not applied"), "{err}");
+        assert!(err.contains("`e2e`") && err.contains("`vibe`"), "{err}");
+        assert!(p.state.read().await.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_match_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pool(
+            dir.path(),
+            &mock_agent::mode_reply("e2e"),
+            false,
+            None,
+            true,
+        );
+        assert!(p.get_or_create("t", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn strict_response_without_options_fails_session_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+        let p = pool(dir.path(), reply, false, None, true);
+        let err = p.get_or_create("t", None).await.unwrap_err().to_string();
+        assert!(err.contains("did not report the `mode` option"), "{err}");
+        assert!(p.state.read().await.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_response_lacking_the_requested_option_fails_session_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","id":"model","name":"Model","currentValue":"x","options":[]}]}}"#;
+        let p = pool(dir.path(), reply, false, None, true);
+        let err = p.get_or_create("t", None).await.unwrap_err().to_string();
+        assert!(err.contains("did not report the `mode` option"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_strict_response_without_options_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+        let p = pool(dir.path(), reply, false, None, false);
+        assert!(p.get_or_create("t", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn strict_error_response_fails_session_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad"}}"#;
+        let p = pool(dir.path(), reply, false, None, true);
+        let err = p.get_or_create("t", None).await.unwrap_err().to_string();
+        assert!(err.contains("failed to set default config option"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_strict_error_response_is_only_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad"}}"#;
+        let p = pool(dir.path(), reply, false, None, false);
+        assert!(p.get_or_create("t", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_new_meta_is_sent_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = serde_json::json!({"kiro": {"settings": {"workflows": {"enabled": true}}}});
+        let reply = mock_agent::mode_reply("e2e");
+        // The mock refuses session/new without the meta.
+        let with = pool(dir.path(), &reply, true, Some(meta), true);
+        assert!(with.workflows_enabled());
+        assert!(with.get_or_create("t", None).await.is_ok());
+        let dir2 = tempfile::tempdir().unwrap();
+        let without = pool(dir2.path(), &reply, true, None, true);
+        assert!(!without.workflows_enabled());
+        assert!(without.get_or_create("t", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_error_is_not_masked_by_a_successful_slash_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad"}}"#;
+        // The fallback prompt (id 4) succeeds, yet strict mode must still fail.
+        let strict = pool_with_prompt(dir.path(), reply, false, None, true, true);
+        let err = strict
+            .get_or_create("t", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to set default config option"), "{err}");
+        // Non-strict keeps the legacy fallback behaviour.
+        let dir2 = tempfile::tempdir().unwrap();
+        let lenient = pool_with_prompt(dir2.path(), reply, false, None, false, true);
+        assert!(lenient.get_or_create("t", None).await.is_ok());
     }
 }

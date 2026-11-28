@@ -10,6 +10,8 @@ on:
       - 'Cargo.*'
       - 'openab-agent/**'
       - 'agy-acp/**'
+      - '.github/scripts/node_base_arg.sh'
+      - '.github/workflows/docker-smoke-test-unified.yml'
 
 concurrency:
   group: smoke-test-unified-${{ github.event.pull_request.number }}
@@ -85,6 +87,21 @@ jobs:
       - name: Verify agent CLI exists
         run: docker run --rm --entrypoint which openab-unified-${{ matrix.target.name }}:test ${{ matrix.target.agent }}
 
+      - name: Verify Node.js runtime version
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Derive the pin from the target stage's base image rather than an
+          # agent allowlist, so a new Node-based target cannot skip this check,
+          # and an unpinned FROM node: fails here.
+          arg=$(.github/scripts/node_base_arg.sh Dockerfile.unified ${{ matrix.target.name }})
+          if [ -z "$arg" ]; then echo "Not a Node.js-based image; skipping."; exit 0; fi
+          expected=$(awk -F= -v key="ARG $arg" '$1 == key {print $2; exit}' Dockerfile.unified)
+          test -n "$expected" || { echo "::error::Failed to extract $arg from Dockerfile.unified"; exit 1; }
+          actual=$(docker run --rm --entrypoint node openab-unified-${{ matrix.target.name }}:test --version)
+          [ "$actual" = "v$expected" ] || { echo "::error::Node.js version mismatch: expected v$expected ($arg), got $actual"; exit 1; }
+          echo "✅ Node.js $actual"
+
       - name: Verify Codex runtime versions
         if: matrix.target.name == 'codex'
         run: |
@@ -97,6 +114,22 @@ jobs:
             | grep -F "@agentclientprotocol/codex-acp ${CODEX_ACP_VERSION}"
           docker run --rm --entrypoint codex openab-unified-codex:test --version \
             | grep -F "codex-cli ${CODEX_VERSION}"
+
+      - name: Verify codex-acp uses the pinned Codex CLI
+        if: matrix.target.name == 'codex'
+        run: |
+          # codex-acp runs the @openai/codex npm nests under it unless CODEX_PATH
+          # is set, and OpenAB clears the agent environment before spawning
+          # (env_clear in crates/openab-core/src/acp/connection.rs). Run it the
+          # same way and require the CLI it uses to match CODEX_VERSION, so
+          # CODEX_ACP_VERSION must be bumped to a release whose @openai/codex
+          # range includes CODEX_VERSION.
+          CODEX_VERSION=$(awk -F= '$1 == "ARG CODEX_VERSION" {print $2; exit}' Dockerfile.unified)
+          test -n "$CODEX_VERSION"
+          docker run --rm --entrypoint env openab-unified-codex:test -i \
+            HOME=/home/node PATH=/usr/local/bin:/usr/bin:/bin USER=node \
+            codex-acp cli -V \
+            | grep -Fx "codex-cli ${CODEX_VERSION}"
 
       - name: Verify Codex agent command is a single token
         if: matrix.target.name == 'codex'
@@ -151,6 +184,20 @@ jobs:
           docker run --rm --entrypoint node openab-unified-claude:test \
             -e 'console.log(require("/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/package.json").version)' \
             | grep -Fx "${CLAUDE_AGENT_ACP_VERSION}"
+          # claude-agent-acp runs the native binary of its own
+          # @anthropic-ai/claude-agent-sdk dependency unless CLAUDE_CODE_EXECUTABLE
+          # is set. OpenAB clears the agent environment before spawning
+          # (env_clear in crates/openab-core/src/acp/connection.rs), so a Docker
+          # ENV never reaches it. This checks the default image with an empty
+          # environment and no CLAUDE_CODE_EXECUTABLE; it does not model
+          # [agent].env or inherit_env. The CLI the adapter runs must match
+          # CLAUDE_CODE_VERSION, so CLAUDE_AGENT_ACP_VERSION must be bumped to a
+          # release whose SDK ships that Claude Code version.
+          actual=$(docker run --rm --entrypoint env openab-unified-claude:test -i \
+            HOME=/home/node PATH=/usr/local/bin:/usr/bin:/bin USER=node \
+            claude-agent-acp --cli --version)
+          echo "claude-agent-acp --cli --version: $actual"
+          [ "${actual%% *}" = "$CLAUDE_CODE_VERSION" ] || { echo "::error::claude-agent-acp runs Claude Code '$actual', expected $CLAUDE_CODE_VERSION (CLAUDE_CODE_VERSION)"; exit 1; }
 
       - name: Verify Claude agent command is the ACP adapter
         if: matrix.target.name == 'claude'

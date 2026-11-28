@@ -572,7 +572,8 @@ async fn main() -> anyhow::Result<()> {
             .saturating_add(cfg.pool.hung_grace_secs),
         cfg.pool.session_ttl_hours,
         cfg.pool.default_config_options,
-    );
+    )
+    .with_strict_default_config_options(cfg.pool.strict_default_config_options);
     // Facade session wiring: only when the facade is actually serving. With no `[mcp]` there is
     // no registrar and no facade url, and the pool simply starts sessions without browser
     // capabilities — there is no longer a proxy path for it to fall back to.
@@ -1018,19 +1019,28 @@ async fn main() -> anyhow::Result<()> {
         });
 
     // Now we can build the AdapterRouter (needs relay_ctx).
-    let router = Arc::new(
-        AdapterRouter::new(
-            pool.clone(),
-            reactions_cfg,
-            table_mode,
-            cfg.pool.prompt_hard_timeout_secs,
-            cfg.pool.liveness_check_secs,
-            relay_ctx,
-            workspace_aliases,
-            bot_home,
-        )
-        .with_trust(gateway_trust),
-    );
+    // Upstream #1609: Kiro workflow relay, only when `[agent].session_new_meta` enables it.
+    let workflow_relay =
+        pool.workflows_enabled()
+            .then(|| openab_core::workflow_tail::WorkflowRelayConfig {
+                tail_quiet: std::time::Duration::from_secs(cfg.pool.workflow_tail_quiet_secs),
+                tail_max: std::time::Duration::from_secs(cfg.pool.workflow_tail_max_secs),
+            });
+    let router = AdapterRouter::new(
+        pool.clone(),
+        reactions_cfg,
+        table_mode,
+        cfg.pool.prompt_hard_timeout_secs,
+        cfg.pool.liveness_check_secs,
+        relay_ctx,
+        workspace_aliases,
+        bot_home,
+    )
+    .with_trust(gateway_trust);
+    let router = Arc::new(match workflow_relay {
+        Some(relay) => router.with_workflow_relay(relay),
+        None => router,
+    });
 
     // Shared slot for Discord ShardMessenger (set in ready handler, used by ctl for agent.status)
     let ctl_shard: ctl::ShardSlot = Arc::new(std::sync::OnceLock::new());

@@ -151,7 +151,8 @@ pub trait DispatchTarget: Send + Sync + 'static {
     async fn ensure_session(&self, session_key: &str, working_dir: Option<&str>) -> Result<bool>;
 
     /// Destroy the session for `session_key` (used to rollback on directive failure).
-    async fn reset_session(&self, session_key: &str);
+    /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
+    async fn discard_session(&self, session_key: &str);
 
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
@@ -194,8 +195,8 @@ impl DispatchTarget for AdapterRouter {
         self.pool().get_or_create(session_key, working_dir).await
     }
 
-    async fn reset_session(&self, session_key: &str) {
-        let _ = self.pool().reset_session(session_key).await;
+    async fn discard_session(&self, session_key: &str) {
+        let _ = self.pool().discard_session(session_key).await;
     }
 
     async fn stream_prompt_blocks(
@@ -669,7 +670,9 @@ async fn consumer_loop(
                 "dispatch_batch exceeded per-lane watchdog — resetting session and abandoning batch"
             );
             let session_key = Dispatcher::session_key(&thread_channel);
-            target.reset_session(&session_key).await;
+            // Upstream renamed the trait hook to discard_session (#1557): it tears the
+            // session down but keeps the thread's [[ws:]] workspace, like hung eviction.
+            target.discard_session(&session_key).await;
             let _ = adapter
                 .send_message(
                     &thread_channel,
@@ -788,10 +791,10 @@ async fn dispatch_batch(
                 let title_to_apply = pr.metadata.title.clone();
 
                 // If workspace resolution failed on a NEW session, rollback and abort.
-                // Reset FIRST to minimize TOCTOU window (擺渡 F1), then rename.
+                // Discard FIRST to minimize TOCTOU window (擺渡 F1), then rename.
                 if let Some(Err(e)) = ws_resolved {
-                    target.reset_session(&session_key).await;
-                    // Apply title after reset so the thread is identifiable.
+                    target.discard_session(&session_key).await;
+                    // Apply title after the discard so the thread is identifiable.
                     if let Some(ref title) = title_to_apply {
                         if !title.is_empty() {
                             let _ = adapter.rename_thread(&dispatch_channel, title).await;
@@ -1267,6 +1270,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             inherit_env: vec![],
             command_explicit: true,
+            session_new_meta: None,
         };
         let pool = Arc::new(SessionPool::new(
             agent_cfg,
@@ -1505,7 +1509,7 @@ mod tests {
             Ok(true)
         }
 
-        async fn reset_session(&self, _session_key: &str) {}
+        async fn discard_session(&self, _session_key: &str) {}
 
         async fn stream_prompt_blocks(
             &self,
