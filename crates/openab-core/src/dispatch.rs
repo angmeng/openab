@@ -316,7 +316,7 @@ impl Dispatcher {
     /// so each (thread, sender) pair gets its own mpsc and consumer.
     ///
     /// Note: this is the *dispatcher* key, not the *session pool* key. Session pool keys
-    /// are always `<platform>:<thread_id>` regardless of grouping (the ACP session is
+    /// are built by `adapter::pool_thread_key` regardless of grouping (the ACP session is
     /// shared per-thread by design).
     pub fn key(&self, platform: &str, thread_id: &str, sender_id: &str) -> String {
         match self.grouping {
@@ -330,11 +330,7 @@ impl Dispatcher {
     /// Unlike dispatcher keys, session keys never include sender identity.
     /// They track the logical conversation thread across all grouping modes.
     fn session_key(thread_channel: &ChannelRef) -> String {
-        let logical_thread_id = thread_channel
-            .thread_id
-            .as_deref()
-            .unwrap_or(&thread_channel.channel_id);
-        format!("{}:{}", thread_channel.platform, logical_thread_id)
+        crate::adapter::pool_thread_key(&thread_channel.platform, thread_channel)
     }
 
     /// Submit one arrival event for the given thread.

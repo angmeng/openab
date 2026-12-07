@@ -391,6 +391,22 @@ impl std::hash::Hash for ChannelRef {
     }
 }
 
+/// Session pool key for a conversation: `<platform>:<thread_id or channel_id>`.
+///
+/// Slack is the exception (fork): a Slack `thread_ts` is unique only within its
+/// channel, so a Slack thread key is `slack:<channel_id>:<thread_ts>`. Before
+/// 2026-12 it was `slack:<thread_ts>`; `SessionPool` adopts state stored under
+/// that legacy key the first time the new key is used.
+pub fn pool_thread_key(platform: &str, channel: &ChannelRef) -> String {
+    match channel.thread_id.as_deref() {
+        Some(thread_ts) if platform == "slack" => {
+            format!("slack:{}:{}", channel.channel_id, thread_ts)
+        }
+        Some(thread_id) => format!("{platform}:{thread_id}"),
+        None => format!("{platform}:{}", channel.channel_id),
+    }
+}
+
 /// Identifies a message across platforms.
 #[derive(Clone, Debug)]
 pub struct MessageRef {
@@ -774,14 +790,7 @@ impl AdapterRouter {
         let content_blocks =
             Self::pack_arrival_event(&ctx.sender_json, &ctx.prompt, ctx.extra_blocks);
 
-        let thread_key = format!(
-            "{}:{}",
-            adapter.platform(),
-            ctx.thread_channel
-                .thread_id
-                .as_deref()
-                .unwrap_or(&ctx.thread_channel.channel_id)
-        );
+        let thread_key = pool_thread_key(adapter.platform(), &ctx.thread_channel);
 
         if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
             let msg = format_user_error(&e.to_string());
@@ -2503,6 +2512,39 @@ async fn dispatch_relay_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chan(platform: &str, channel_id: &str, thread_id: Option<&str>) -> ChannelRef {
+        ChannelRef {
+            platform: platform.into(),
+            channel_id: channel_id.into(),
+            thread_id: thread_id.map(Into::into),
+            parent_id: None,
+            origin_event_id: None,
+        }
+    }
+
+    #[test]
+    fn pool_thread_key_scopes_slack_threads_to_their_channel() {
+        // Same thread_ts in two channels → two keys.
+        let a = pool_thread_key("slack", &chan("slack", "C1", Some("111.222")));
+        let b = pool_thread_key("slack", &chan("slack", "C2", Some("111.222")));
+        assert_eq!(a, "slack:C1:111.222");
+        assert_eq!(b, "slack:C2:111.222");
+        // No thread → channel key, unchanged.
+        assert_eq!(
+            pool_thread_key("slack", &chan("slack", "D9", None)),
+            "slack:D9"
+        );
+        // Other platforms keep `<platform>:<thread or channel>`.
+        assert_eq!(
+            pool_thread_key("telegram", &chan("telegram", "-100", Some("7"))),
+            "telegram:7"
+        );
+        assert_eq!(
+            pool_thread_key("discord", &chan("discord", "42", None)),
+            "discord:42"
+        );
+    }
 
     #[test]
     fn acp_reply_limit_is_unbounded_others_use_adapter_limit() {
