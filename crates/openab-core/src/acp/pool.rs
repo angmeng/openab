@@ -125,6 +125,42 @@ fn remove_if_same_handle<T>(
     }
 }
 
+/// The pre-2026-12 key for a Slack thread key (fork). Slack keys were `slack:<thread_ts>`; they
+/// are now `slack:<channel_id>:<thread_ts>` (see `adapter::pool_thread_key`). Returns `None` for
+/// any other key, including a Slack key with no thread.
+fn legacy_slack_key(key: &str) -> Option<String> {
+    let (_channel, thread_ts) = key.strip_prefix("slack:")?.split_once(':')?;
+    Some(format!("slack:{thread_ts}"))
+}
+
+/// Move the persisted state of `legacy` to `key`: resumable session id, workspace and last-seen
+/// time. Does nothing when `key` already has state of its own. Returns whether anything moved.
+fn adopt_legacy_entries(state: &mut PoolState, key: &str, legacy: &str) -> bool {
+    let key_has_state = state.active.contains_key(key)
+        || state.suspended.contains_key(key)
+        || state.persisted.contains_key(key)
+        || state.session_workdirs.contains_key(key);
+    if key_has_state {
+        return false;
+    }
+    let mut moved = false;
+    for map in [
+        &mut state.suspended,
+        &mut state.persisted,
+        &mut state.session_workdirs,
+    ] {
+        if let Some(v) = map.remove(legacy) {
+            map.insert(key.to_string(), v);
+            moved = true;
+        }
+    }
+    if let Some(v) = state.last_seen.remove(legacy) {
+        state.last_seen.insert(key.to_string(), v);
+        moved = true;
+    }
+    moved
+}
+
 fn get_or_insert_gate(map: &mut HashMap<String, Arc<Mutex<()>>>, key: &str) -> Arc<Mutex<()>> {
     map.entry(key.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -511,6 +547,32 @@ impl SessionPool {
         }
     }
 
+    /// If `thread_id` is a Slack thread key and its state is still stored under the legacy
+    /// `slack:<thread_ts>` key, move that state to `thread_id` and persist it, so threads from
+    /// before the key change still resume. The read-locked check keeps the common case cheap.
+    async fn adopt_legacy_key(&self, thread_id: &str) {
+        let Some(legacy) = legacy_slack_key(thread_id) else {
+            return;
+        };
+        {
+            let state = self.state.read().await;
+            let legacy_present = state.suspended.contains_key(&legacy)
+                || state.persisted.contains_key(&legacy)
+                || state.session_workdirs.contains_key(&legacy)
+                || state.last_seen.contains_key(&legacy);
+            if !legacy_present {
+                return;
+            }
+        }
+        let mut state = self.state.write().await;
+        if adopt_legacy_entries(&mut state, thread_id, &legacy) {
+            info!(thread_id, legacy = %legacy, "adopted session state from legacy slack key");
+            self.save_mapping(&state.persisted);
+            self.save_seen(&state.last_seen);
+            self.save_meta(&state.session_workdirs);
+        }
+    }
+
     /// Check if session state exists for this thread (active, suspended, or persisted).
     #[allow(dead_code)]
     pub async fn has_active_session(&self, thread_id: &str) -> bool {
@@ -538,6 +600,7 @@ impl SessionPool {
             get_or_insert_gate(&mut state.creating, thread_id)
         };
         let _create_guard = create_gate.lock().await;
+        self.adopt_legacy_key(thread_id).await;
 
         let (existing, suspended_session_id, suspended_last_seen) = {
             let state = self.state.read().await;
@@ -1334,6 +1397,7 @@ impl SessionPool {
 
 #[cfg(test)]
 mod tests {
+    use super::{adopt_legacy_entries, legacy_slack_key};
     use super::{
         better_candidate, classify_hung, classify_idle, get_or_insert_gate, purge_session_entries,
         remove_if_same_handle, resume_expired, PoolState,
@@ -1343,6 +1407,86 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio::time::Instant;
+
+    #[test]
+    fn legacy_slack_key_only_maps_slack_thread_keys() {
+        assert_eq!(
+            legacy_slack_key("slack:C123:1792037203.764879").as_deref(),
+            Some("slack:1792037203.764879")
+        );
+        assert_eq!(legacy_slack_key("slack:C123"), None);
+        assert_eq!(legacy_slack_key("slack:1792037203.764879"), None);
+        assert_eq!(legacy_slack_key("discord:42"), None);
+        assert_eq!(legacy_slack_key("ambient:slack:C123"), None);
+    }
+
+    #[test]
+    fn adopt_legacy_entries_moves_all_persisted_state() {
+        let mut state = empty_pool_state();
+        let (key, legacy) = ("slack:C1:111.222", "slack:111.222");
+        state.suspended.insert(legacy.into(), "sess-1".into());
+        state.persisted.insert(legacy.into(), "sess-1".into());
+        state.session_workdirs.insert(legacy.into(), "/ws".into());
+        state.last_seen.insert(legacy.into(), 42);
+        state.persisted.insert("slack:999.000".into(), "other".into());
+
+        assert!(adopt_legacy_entries(&mut state, key, legacy));
+
+        assert_eq!(state.suspended.get(key).map(String::as_str), Some("sess-1"));
+        assert_eq!(state.persisted.get(key).map(String::as_str), Some("sess-1"));
+        assert_eq!(state.session_workdirs.get(key).map(String::as_str), Some("/ws"));
+        assert_eq!(state.last_seen.get(key), Some(&42));
+        assert!(!state.suspended.contains_key(legacy));
+        assert!(!state.persisted.contains_key(legacy));
+        assert!(!state.session_workdirs.contains_key(legacy));
+        assert!(!state.last_seen.contains_key(legacy));
+        // Unrelated legacy keys stay where they are.
+        assert!(state.persisted.contains_key("slack:999.000"));
+    }
+
+    #[test]
+    fn adopt_legacy_entries_never_overwrites_new_key_state() {
+        let mut state = empty_pool_state();
+        let (key, legacy) = ("slack:C1:111.222", "slack:111.222");
+        state.persisted.insert(key.into(), "new".into());
+        state.persisted.insert(legacy.into(), "old".into());
+
+        assert!(!adopt_legacy_entries(&mut state, key, legacy));
+        assert_eq!(state.persisted.get(key).map(String::as_str), Some("new"));
+        assert_eq!(state.persisted.get(legacy).map(String::as_str), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn adopt_legacy_key_persists_the_move_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("thread_map.json"),
+            r#"{"slack:111.222":"sess-1"}"#,
+        )
+        .unwrap();
+        let agent = crate::config::AgentConfig {
+            command: "true".into(),
+            args: vec![],
+            working_dir: "/tmp".into(),
+            env: HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: None,
+        };
+        let pool =
+            super::SessionPool::new_in(agent, 1, 60, 0, HashMap::new(), dir.path().to_path_buf());
+
+        pool.adopt_legacy_key("slack:C1:111.222").await;
+
+        let on_disk: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("thread_map.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_disk,
+            HashMap::from([("slack:C1:111.222".to_string(), "sess-1".to_string())])
+        );
+    }
 
     /// Registrar double that records every mint, so a test can assert one never happened.
     #[cfg(feature = "acp-mcp")]
@@ -1371,11 +1515,11 @@ mod tests {
     }
 
     /// Build an empty `PoolState` for a helper-level test.
-    #[cfg(feature = "acp-mcp")]
     fn empty_pool_state() -> super::PoolState {
         super::PoolState {
             active: HashMap::new(),
             cancel_handles: HashMap::new(),
+            #[cfg(feature = "acp-mcp")]
             facade_tokens: HashMap::new(),
             activity: HashMap::new(),
             pgids: HashMap::new(),

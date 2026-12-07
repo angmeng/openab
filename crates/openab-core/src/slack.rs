@@ -2725,11 +2725,13 @@ async fn handle_message(
     )
     .await;
 
-    let thread_id = thread_channel
-        .thread_id
-        .as_deref()
-        .unwrap_or(&thread_channel.channel_id);
-    let thread_key = dispatcher.key("slack", thread_id, &sender.sender_id);
+    // A thread_ts is unique only within its channel, so the queue key carries the
+    // channel too (same rule as `pool_thread_key`).
+    let thread_id = match thread_channel.thread_id.as_deref() {
+        Some(ts) => format!("{}:{}", thread_channel.channel_id, ts),
+        None => thread_channel.channel_id.clone(),
+    };
+    let thread_key = dispatcher.key("slack", &thread_id, &sender.sender_id);
     let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
     let buf_msg = crate::dispatch::BufferedMessage {
         sender_json,
