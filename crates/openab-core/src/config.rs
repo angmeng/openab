@@ -1833,6 +1833,13 @@ pub struct PoolConfig {
     /// relaying late workflow output. 0 disables the relay.
     #[serde(default = "default_workflow_tail_max_secs")]
     pub workflow_tail_max_secs: u64,
+    /// Directory for the pool's state files (`thread_map.json`, `session_meta.json`,
+    /// `thread_seen.json`). Default (unset): `$HOME/.openab`. Set a different directory for
+    /// each openab process that shares a `$HOME`: every pool saves its whole map, so pools
+    /// sharing one directory overwrite each other's entries. Must be an absolute path. No `~`
+    /// expansion: write `${HOME}/...`.
+    #[serde(default)]
+    pub state_dir: Option<String>,
 }
 
 fn default_workflow_tail_quiet_secs() -> u64 {
@@ -2085,6 +2092,7 @@ impl Default for PoolConfig {
             strict_default_config_options: false,
             workflow_tail_quiet_secs: default_workflow_tail_quiet_secs(),
             workflow_tail_max_secs: default_workflow_tail_max_secs(),
+            state_dir: None,
         }
     }
 }
@@ -2408,6 +2416,14 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
         config.pool.workflow_tail_max_secs == 0 || config.pool.workflow_tail_quiet_secs > 0,
         "pool.workflow_tail_quiet_secs must be > 0 when pool.workflow_tail_max_secs > 0"
     );
+    if let Some(dir) = config.pool.state_dir.as_deref() {
+        // An unset `${VAR}` expands to "", so a relative or empty value here usually means a
+        // missing env var. Resolving it against the process cwd would hide that.
+        anyhow::ensure!(
+            std::path::Path::new(dir).is_absolute(),
+            "pool.state_dir must be an absolute path, got {dir:?} (write ${{HOME}}/..., not ~/...)"
+        );
+    }
 
     // Validate max_buffered_messages > 0 (tokio::sync::mpsc::channel panics on 0)
     // and max_batch_tokens > 0 (otherwise the consumer's token-cap check forces every
@@ -2776,6 +2792,28 @@ mod tests {
         assert!(cfg.pool.strict_default_config_options);
         assert_eq!(cfg.pool.workflow_tail_quiet_secs, 5);
         assert_eq!(cfg.pool.workflow_tail_max_secs, 60);
+    }
+
+    #[test]
+    fn pool_state_dir_defaults_to_unset() {
+        let cfg = parse_config_str(DISCORD_STUB, "test").unwrap();
+        assert_eq!(cfg.pool.state_dir, None);
+    }
+
+    #[test]
+    fn pool_state_dir_accepts_an_absolute_path() {
+        let raw = format!("{DISCORD_STUB}[pool]\nstate_dir = \"/var/lib/openab/tifa\"\n");
+        let cfg = parse_config_str(&raw, "test").unwrap();
+        assert_eq!(cfg.pool.state_dir.as_deref(), Some("/var/lib/openab/tifa"));
+    }
+
+    #[test]
+    fn pool_state_dir_rejects_relative_empty_and_tilde() {
+        for bad in ["", "state/tifa", "~/.openab/tifa"] {
+            let raw = format!("{DISCORD_STUB}[pool]\nstate_dir = \"{bad}\"\n");
+            let err = parse_config_str(&raw, "test").unwrap_err().to_string();
+            assert!(err.contains("pool.state_dir"), "{bad:?}: {err}");
+        }
     }
 
     #[test]

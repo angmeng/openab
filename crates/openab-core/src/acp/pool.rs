@@ -385,25 +385,34 @@ impl SessionPool {
         ttl_hours: u64,
         default_config_options: HashMap<String, String>,
     ) -> Self {
-        // HOME on Unix, USERPROFILE on Windows; the OS temp dir only as a last
-        // resort (literal /tmp does not exist on Windows).
-        let openab_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".openab");
         Self::new_in(
             config,
             max_sessions,
             hung_threshold_secs,
             ttl_hours,
             default_config_options,
-            openab_dir,
+            Self::state_dir(None),
         )
     }
 
-    /// [`Self::new`] with the `thread_map.json` / `session_meta.json` directory given explicitly.
-    fn new_in(
+    /// The directory for the pool's state files: `[pool] state_dir` when set, else
+    /// `$HOME/.openab`.
+    pub fn state_dir(configured: Option<&str>) -> PathBuf {
+        if let Some(dir) = configured {
+            return PathBuf::from(dir);
+        }
+        // HOME on Unix, USERPROFILE on Windows; the OS temp dir only as a last
+        // resort (literal /tmp does not exist on Windows).
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".openab")
+    }
+
+    /// [`Self::new`] with the directory for `thread_map.json`, `session_meta.json` and
+    /// `thread_seen.json` given explicitly (see [`Self::state_dir`]).
+    pub fn new_in(
         config: AgentConfig,
         max_sessions: usize,
         hung_threshold_secs: u64,
@@ -411,7 +420,9 @@ impl SessionPool {
         default_config_options: HashMap<String, String>,
         openab_dir: PathBuf,
     ) -> Self {
-        let _ = std::fs::create_dir_all(&openab_dir);
+        if let Err(e) = std::fs::create_dir_all(&openab_dir) {
+            warn!(path = %openab_dir.display(), error = %e, "cannot create pool state dir; session state will not persist");
+        }
         let mapping_path = openab_dir.join("thread_map.json");
         let meta_path = openab_dir.join("session_meta.json");
         let seen_path = openab_dir.join("thread_seen.json");
@@ -1871,6 +1882,99 @@ mod tests {
             Some(&"session-other".to_string())
         );
         assert!(state.activity.contains_key("other"));
+    }
+
+    #[test]
+    fn state_dir_uses_the_configured_path_else_home_openab() {
+        assert_eq!(
+            super::SessionPool::state_dir(Some("/srv/openab/bot-a")),
+            std::path::PathBuf::from("/srv/openab/bot-a")
+        );
+        let default = super::SessionPool::state_dir(None);
+        assert!(default.ends_with(".openab"), "{}", default.display());
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(default, std::path::PathBuf::from(home).join(".openab"));
+        }
+    }
+
+    /// Two processes that share `$HOME` but set different `[pool] state_dir`s, each seeded with
+    /// a copy of the same shared files (the one-time split). Each loads the copy and then saves
+    /// only into its own directory, so neither drops nor overwrites the other's entries.
+    #[tokio::test]
+    async fn pools_in_separate_state_dirs_do_not_overwrite_each_other() {
+        let shared = HashMap::from([
+            ("slack:C1:1.1".to_string(), "sess-a".to_string()),
+            ("discord:9".to_string(), "sess-b".to_string()),
+        ]);
+        let seen = HashMap::from([("slack:C1:1.1".to_string(), 100u64)]);
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for dir in [&dir_a, &dir_b] {
+            std::fs::write(
+                dir.path().join("thread_map.json"),
+                serde_json::to_string(&shared).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("thread_seen.json"),
+                serde_json::to_string(&seen).unwrap(),
+            )
+            .unwrap();
+        }
+        let new_pool = |dir: &std::path::Path| {
+            super::SessionPool::new_in(
+                crate::config::AgentConfig::default(),
+                1,
+                60,
+                0,
+                HashMap::new(),
+                dir.to_path_buf(),
+            )
+        };
+        let (a, b) = (new_pool(dir_a.path()), new_pool(dir_b.path()));
+        for pool in [&a, &b] {
+            let state = pool.state.read().await;
+            assert_eq!(state.persisted, shared, "each pool loads its own copy");
+            assert_eq!(state.suspended, shared);
+            assert_eq!(state.last_seen, seen);
+        }
+
+        // A replaces one session and B starts a new thread; each persists its whole map.
+        {
+            let mut state = a.state.write().await;
+            state
+                .persisted
+                .insert("slack:C1:1.1".to_string(), "sess-a2".to_string());
+            a.save_mapping(&state.persisted);
+        }
+        {
+            let mut state = b.state.write().await;
+            state
+                .persisted
+                .insert("feishu:x".to_string(), "sess-c".to_string());
+            state.last_seen.insert("feishu:x".to_string(), 200);
+            b.save_mapping(&state.persisted);
+            b.save_seen(&state.last_seen);
+        }
+
+        let on_disk = |dir: &std::path::Path, file: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            on_disk(dir_a.path(), "thread_map.json"),
+            serde_json::json!({"slack:C1:1.1": "sess-a2", "discord:9": "sess-b"})
+        );
+        assert_eq!(
+            on_disk(dir_b.path(), "thread_map.json"),
+            serde_json::json!({"slack:C1:1.1": "sess-a", "discord:9": "sess-b", "feishu:x": "sess-c"})
+        );
+        assert_eq!(
+            on_disk(dir_a.path(), "thread_seen.json"),
+            serde_json::json!({"slack:C1:1.1": 100})
+        );
+        assert_eq!(
+            on_disk(dir_b.path(), "thread_seen.json"),
+            serde_json::json!({"slack:C1:1.1": 100, "feishu:x": 200})
+        );
     }
 
     /// A pool whose `thread_map.json` / `session_meta.json` live in `dir`, with these

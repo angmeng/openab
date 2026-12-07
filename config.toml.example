@@ -283,6 +283,9 @@ session_ttl_hours = 24
 # Late Kiro workflow output relay (needs [agent].session_new_meta above).
 # workflow_tail_quiet_secs = 20
 # workflow_tail_max_secs = 900
+# Where thread_map.json / session_meta.json / thread_seen.json live. Default: $HOME/.openab.
+# Give each openab process that shares a $HOME its own directory (absolute path, no ~).
+# state_dir = "${HOME}/.openab/pool-state/my-bot"
 
 [markdown]
 tables = "code"  # "code" (default) | "bullets" | "off"

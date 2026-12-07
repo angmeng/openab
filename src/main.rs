@@ -564,7 +564,9 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let pool_inner = acp::SessionPool::new(
+    let pool_state_dir = acp::SessionPool::state_dir(cfg.pool.state_dir.as_deref());
+    info!(path = %pool_state_dir.display(), "session pool state dir");
+    let pool_inner = acp::SessionPool::new_in(
         cfg.agent,
         cfg.pool.max_sessions,
         cfg.pool
@@ -572,6 +574,7 @@ async fn main() -> anyhow::Result<()> {
             .saturating_add(cfg.pool.hung_grace_secs),
         cfg.pool.session_ttl_hours,
         cfg.pool.default_config_options,
+        pool_state_dir,
     )
     .with_strict_default_config_options(cfg.pool.strict_default_config_options);
     // Facade session wiring: only when the facade is actually serving. With no `[mcp]` there is
