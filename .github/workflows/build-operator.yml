@@ -141,7 +141,7 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -185,7 +185,7 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -227,7 +227,7 @@ jobs:
 
       - name: Upload digest
         if: inputs.dry_run != true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.agent }}-${{ matrix.platform.arch }}
           path: /tmp/digests/*
@@ -268,7 +268,7 @@ jobs:
             fi
           done
 
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -352,7 +352,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -439,6 +439,33 @@ jobs:
       - name: Build and push chart to OCI
         env:
           CHART_VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
         run: |
+          set -euo pipefail
           helm package charts/openab
-          helm push openab-${CHART_VERSION}.tgz oci://ghcr.io/${{ github.repository_owner }}/charts
+          # Helm v4 requires the bare registry host (no oci:// scheme).
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io -u "$OWNER" --password-stdin
+
+          # GHCR can briefly return "not found" on Helm v4's immediate OCI Tag call
+          # right after manifest upload (#1832); retry with short backoff.
+          pushed=false
+          for attempt in 1 2 3; do
+            if helm push "openab-${CHART_VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"; then
+              pushed=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep_secs=$((attempt * 5))
+              echo "::warning::helm push attempt ${attempt} failed; retrying in ${sleep_secs}s..."
+              sleep "$sleep_secs"
+            fi
+          done
+          if [ "$pushed" != "true" ]; then
+            echo "::error::helm push failed after 3 attempts for openab:${CHART_VERSION}"
+            exit 1
+          fi
+
+          # Confirm the pushed tag is actually visible in GHCR.
+          helm show chart "oci://ghcr.io/${OWNER}/charts/openab" --version "${CHART_VERSION}" > /dev/null
+          echo "Verified oci://ghcr.io/${OWNER}/charts/openab:${CHART_VERSION} is readable."
