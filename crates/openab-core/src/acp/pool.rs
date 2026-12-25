@@ -2445,7 +2445,7 @@ mod config_option_tests {
             command_explicit: true,
             session_new_meta: None,
         };
-        let p = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().join("state"));
+        let p = SessionPool::new_in(agent, 1, 60, 0, HashMap::new(), dir.path().join("state"));
         p.get_or_create("discord:42", None).await.unwrap();
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "discord:42");
     }

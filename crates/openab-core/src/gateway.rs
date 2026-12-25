@@ -1967,6 +1967,7 @@ mod tests {
             agent,
             4,
             60,
+            0,
             HashMap::new(),
             dir.path().join("state"),
         ));
@@ -1976,6 +1977,7 @@ mod tests {
             TableMode::Off,
             60,
             10,
+            None,
             HashMap::new(),
             dir.path().to_path_buf(),
         ));

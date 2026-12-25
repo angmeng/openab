@@ -4348,6 +4348,7 @@ mod tests {
             false, // in_thread
             false, // involved
             true,  // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -4363,6 +4364,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← ignored; owner gating is at the call site
+            false, // mentions_other_bot
         ));
     }
 
@@ -4377,6 +4379,7 @@ mod tests {
             true,  // in_thread
             false, // involved ← bot never posted here
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
