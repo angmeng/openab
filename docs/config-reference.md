@@ -113,12 +113,12 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 
 ## `[gateway]`
 
-Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Google Chat. Connects to the gateway via WebSocket.
+Custom Gateway adapter for platforms like Telegram, LINE, and Feishu/Lark. Connects to the gateway via WebSocket.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `url` | string | *required* | WebSocket URL of the gateway (e.g. `ws://openab-gateway:8080/ws`). |
-| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`, `"googlechat"`). |
+| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`). |
 | `token` | string | — | Shared token for WebSocket authentication (optional but recommended). |
 | `bot_username` | string | — | Bot username for @mention gating in groups. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
@@ -139,7 +139,6 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 
 First-class LINE section — credentials, connection, and L3 identity trust (config-first parity, #1376). Replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for LINE trust — relying on those for LINE is deprecated and warns at startup.
 
-> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` / `[googlechat]` / `[teams]` below — the same applies here).
 
 Each field resolves: config value → `LINE_*` env var → default (deny-all).
 
@@ -196,100 +195,12 @@ private_key_file = "/etc/openab/lineworks_private_key.pem"
 
 ---
 
-## `[wecom]`
-
-Full first-class WeCom section (config-first parity, #1378) — credentials, connection, and L3 identity trust. Each field resolves: config → `WECOM_*` env → default. The adapter requires all five credentials (`corp_id`, `secret`, `token`, `encoding_aes_key`, `agent_id`); an incomplete section (after env fallback) disables the adapter, matching env-only semantics.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `corp_id` | string | — | Corp ID. Env: `WECOM_CORP_ID`. |
-| `secret` | string | — | App secret. Env: `WECOM_SECRET`. |
-| `token` | string | — | Callback token (L1 signature). Env: `WECOM_TOKEN`. |
-| `encoding_aes_key` | string | — | 43-char callback AES key (L1). Env: `WECOM_ENCODING_AES_KEY`. |
-| `agent_id` | string | — | Numeric agent id. Env: `WECOM_AGENT_ID`. |
-| `webhook_path` | string | `/webhook/wecom` | Env: `WECOM_WEBHOOK_PATH`. |
-| `streaming_enabled` | bool | `false` | Recall+resend streaming opt-in. Env: `WECOM_STREAMING_ENABLED`. |
-| `debounce_secs` | u64 | `3` | Debounce window. Env: `WECOM_DEBOUNCE_SECS`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `WECOM_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | WeCom UserIDs. Env: `WECOM_ALLOWED_USERS` (comma-separated). |
-
----
-
-## `[googlechat]`
-
-Full first-class Google Chat section (config-first parity, #1379) — credentials, connection, and L3 identity trust. Each field resolves: config → `GOOGLE_CHAT_*` env → default.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `enabled` | bool | `false` | Enable the adapter. Env: `GOOGLE_CHAT_ENABLED`. |
-| `sa_key_json` | string | — | Inline service-account key JSON (wins over `sa_key_file`). Env: `GOOGLE_CHAT_SA_KEY_JSON`. |
-| `sa_key_file` | string | — | Path to a service-account key file. Env: `GOOGLE_CHAT_SA_KEY_FILE`. |
-| `access_token` | string | — | Static access token alternative. Env: `GOOGLE_CHAT_ACCESS_TOKEN`. |
-| `use_adc` | bool | `false` | Enable keyless ADC: the attached runtime SA impersonates a distinct Chat-app target via IAM Credentials. Requires `roles/iam.serviceAccountTokenCreator` on the target + `iamcredentials.googleapis.com`. Self-impersonation is prohibited. Env: `GOOGLE_CHAT_USE_ADC`. |
-| `adc_target_service_account` | string | — | Dedicated Chat-app SA email to impersonate. Required with `use_adc=true`; MUST differ from the runtime SA. Env: `GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT`. |
-| `audience` | string | — | JWT audience — enables webhook JWT verification (L1). Env: `GOOGLE_CHAT_AUDIENCE`. |
-| `webhook_path` | string | `/webhook/googlechat` | Env: `GOOGLE_CHAT_WEBHOOK_PATH`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `GOOGLE_CHAT_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | User resource names (`users/<id>`). Env: `GOOGLE_CHAT_ALLOWED_USERS`. |
-
-Outbound auth precedence is: a successfully loaded service-account key, then
-ADC, then the configured static `access_token`. ADC mint failures may fall back
-to that static token and log a possible identity switch.
-
-For GKE Workload Identity, set Helm value
-`agents.<name>.gateway.serviceAccountName` to an existing annotated Kubernetes
-ServiceAccount for the runtime GSA. An empty value omits `serviceAccountName`
-and preserves the Kubernetes default identity; it does not inherit per-agent or
-chart-global ServiceAccount values. The chart does not create or annotate the
-ServiceAccount.
-
----
-
-## `[teams]`
-
-Full first-class Teams section (config-first parity, #1380) — credentials, connection, and L3 identity trust. Each field resolves: config → `TEAMS_*` env → default. `app_id` + `app_secret` are mandatory (after env fallback); an incomplete section disables the adapter.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `app_id` | string | — | Azure AD app (bot) ID. Env: `TEAMS_APP_ID`. |
-| `app_secret` | string | — | App client secret. Env: `TEAMS_APP_SECRET`. |
-| `allowed_tenants` | string[] | `[]` (all) | Restrict to tenant IDs. Env: `TEAMS_ALLOWED_TENANTS`. |
-| `oauth_endpoint` | string | Bot Framework | Env: `TEAMS_OAUTH_ENDPOINT`. |
-| `openid_metadata` | string | Bot Framework | Env: `TEAMS_OPENID_METADATA`. |
-| `webhook_path` | string | `/webhook/teams` | Env: `TEAMS_WEBHOOK_PATH`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `TEAMS_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | `activity.from.id` values (`29:…`). Env: `TEAMS_ALLOWED_USERS`. |
-
-<details><summary>Previous trust-only description</summary>
-
-First-class L3 identity trust — same shape and semantics as `[line]`. Each section replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for its platform (deprecated: warns at startup, becomes an error in Phase 2). Platform credentials remain on the gateway env vars (`TEAMS_APP_ID`/`TEAMS_APP_SECRET`) until the Teams config-first parity slice lands (#1380).
-
-> **Trust resolution:** these sections (like `[line]`) apply in **both** deployment modes — the embedded/unified adapter path and the broker's WebSocket path to the standalone `openab-gateway` companion both consult the shared per-platform trust registry. Precedence per platform: `GATEWAY_*` env < `[gateway]` section < `[<platform>]` section (the platform section wins when both are set).
-
-Each field resolves: config value → `TEAMS_*` env var → default (deny-all).
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `allow_all_users` | bool \| omit | `false` (deny-all) | `true` = any user may interact (bypasses `allowed_users` entirely). Env fallback: `{PREFIX}_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | Platform user IDs allowed to interact. Only checked when `allow_all_users` resolves to false. Env fallback: `{PREFIX}_ALLOWED_USERS` (comma-separated). |
-
-Sender ID formats per platform:
-
-| Platform | Sender ID format | Example |
-|----------|-----------------|---------|
-| MS Teams | Bot Framework `activity.from.id` | `"29:1abc..."` |
-
-```toml
-[teams]
-allowed_users = ["29:1abc..."]
-# allow_all_users = true   # explicit opt-in only
-```
-
-</details>
 
 ---
 
 ## `[feishu]`
+
+> **⚠️ Deprecated:** The Feishu/Lark adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
 
 Full first-class Feishu/Lark section (config-first parity, #1377) — credentials, connection, behavior, and L3 identity trust. Each field resolves: config → `FEISHU_*` env → default. `app_id` + `app_secret` are mandatory (after env fallback); an incomplete section disables the adapter. The gateway adapter's parser remains the single source of truth — the section renders into the same form the env vars use, so defaults and enum rules cannot diverge.
 
@@ -341,6 +252,37 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 | `session_new_meta` | table | none | Optional `_meta` object sent verbatim in every `session/new` request. For Kiro workflows: `{ kiro = { settings = { workflows = { enabled = true } } } }`. Enabling workflows also turns on the step-session frame filter and the late-output relay (see [kiro-v3.md](kiro-v3.md)). Must be a table. |
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
+
+### `OPENAB_THREAD_KEY`
+
+openab sets `OPENAB_THREAD_KEY` in every agent process it spawns. The value is the pool key of the one conversation that process serves. openab always sets it: a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+
+Tools the agent launches, such as a per-chat memory MCP server, can use it to scope their data to the conversation without trusting an id supplied by the model.
+
+**Guarantee.** The value is the conversation's pool key, and the value for a given pool key is stable across agent restarts and openab upgrades. Consumers may persist it, for example as the scope id of stored data. openab will not change the form of the value, for example by hashing or encoding it, because consumers that store it (or a hash of it) would lose their data. New sources, with new formats, are not a breaking change.
+
+Isolation between conversations depends on pool keys being unique. A fix that changes how keys are formed, to resolve a collision between conversations or a security issue, is not covered by this guarantee and may give an existing conversation a new value. Such changes are called out in the release notes.
+
+Treat the value as opaque: compare it for equality, but don't parse it. The exact format is not part of the guarantee. For reference, it is currently:
+
+| Source | Key |
+|---|---|
+| Discord | `discord:<channel_id>` (a Discord thread is a channel) |
+| Telegram | `telegram:<chat_id>:<thread_id>` in a thread/topic, or `telegram:<chat_id>` when not in a thread |
+| Slack | `slack:<channel_id>:<thread_ts>` in a thread, or `slack:<channel_id>` when not in a thread |
+| Other chat platforms (LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Ambient sessions | `ambient:<platform>:<channel_id>` |
+| ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
+
+> **Upgrade note (Slack):** Legacy pre-fix Slack thread keys (`slack:<thread_ts>`) omitted `channel_id`, so a one-time, one-way upgrade cleanup drops legacy `slack:<thread_ts>` persisted entries (affected threads start one fresh session; post-upgrade threads and non-thread `slack:<channel_id>` sessions are preserved).
+
+> **Upgrade note (Telegram):** Pre-upgrade persisted Telegram DM keys (`telegram:<user_id>`) are syntactically indistinguishable from legacy pre-fix Telegram thread keys (`telegram:<message_thread_id>`), so the one-time upgrade cleanup resets pre-upgrade Telegram DM session continuity once alongside legacy thread keys (affected chats start one fresh session; post-upgrade DM sessions are preserved).
+
+**One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
+
+**Trust model.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
+
+**ACP keys are session-bearing.** For ACP conversations the value embeds the session's uuid, and that is enough to resume the session. openab hashes it in every log line for this reason. A tool must not log the raw value, forward it, or store it in plaintext. To persist a scope, store a hash of the value instead, for example its SHA-256. Since openab will not change the form of the value, the hash is just as stable. Doing this for every source keeps a tool from having to tell ACP keys apart.
 
 ### Authentication
 
@@ -979,10 +921,6 @@ Each platform is auto-enabled when its env vars are present:
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
 | LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
 | Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
-| Google Chat | `GOOGLE_CHAT_ENABLED=true` | `GOOGLE_CHAT_SA_KEY_JSON`, `GOOGLE_CHAT_SA_KEY_FILE`, `GOOGLE_CHAT_ACCESS_TOKEN`, `GOOGLE_CHAT_AUDIENCE`, `GOOGLE_CHAT_WEBHOOK_PATH` |
-| WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
-| Teams | `TEAMS_APP_ID` | `TEAMS_WEBHOOK_PATH` |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >
-> ⚠️ **Google Chat JWT**: When `GOOGLE_CHAT_AUDIENCE` is unset, webhook requests are **not** verified via JWT. Set this to your Google Chat app's project number or service account email in production to enable request authentication. If `GOOGLE_CHAT_SA_KEY_FILE` is set but the file cannot be read, the adapter starts without token authentication (warn logged).

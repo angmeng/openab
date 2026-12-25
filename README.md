@@ -6,7 +6,7 @@ English | [繁體中文](README.zh-TW.md)
 
 ![OpenAB banner](images/banner.jpg)
 
-A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**, and any [Agent Client Protocol](https://github.com/anthropics/agent-protocol)-compatible coding CLI (Kiro CLI, Claude Code, Codex, Gemini, OpenCode, MiMo-Code, Kimi Code, Copilot CLI, Grok Build, Devin, Antigravity, Pi, etc.) over stdio JSON-RPC — delivering the next-generation development experience. **Telegram, LINE, Feishu/Lark, Google Chat, WeCom, and Microsoft Teams** are available through gateway adapters, either compiled into the unified binary or deployed as the standalone [Custom Gateway](crates/openab-gateway/).
+A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**, and any [Agent Client Protocol](https://github.com/anthropics/agent-protocol)-compatible coding CLI (Kiro CLI, Claude Code, Codex, Gemini, OpenCode, MiMo-Code, Kimi Code, Copilot CLI, Grok Build, Devin, Antigravity, Pi, etc.) over stdio JSON-RPC — delivering the next-generation development experience. **Telegram, LINE, and Feishu/Lark** are available through gateway adapters, either compiled into the unified binary or deployed as the standalone [Custom Gateway](crates/openab-gateway/).
 
 🪼 **Join our community!** Come say hi on Discord — we'd love to have you: **[🪼 OpenAB — Official](https://openab.dev/discord)** 🎉
 
@@ -24,19 +24,17 @@ A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**,
 │ LINE         │◄webhook/API─►┤        │ or in-process        │ cursor-agent acp        │
 │ User         │              │        │ (unified)            │                         │
 ├──────────────┤              │ ┌──────┴───────────┐          │ opencode acp            │
-│ Feishu/Lark  │◄─WS/webhook─►┼►│ gateway adapters │          │ mimo acp                │
-│ User         │              │ │ standalone or    │          │ kimi acp                │
-│              │              │ │                  │          │ grok agent stdio        │
-├──────────────┤              │ │ embedded unified │          │ devin acp               │
-│ Google Chat  │◄webhook/API─►┤ └──────────────────┘          │ agy-acp                 │
-│ User         │              │                               │ pi-acp                  │
-├──────────────┤              │                               │ openab-agent            │
-│ WeCom        │◄webhook/API─►┤                               │ agentcore-acp           │
-│ User         │              │                               │  └─ AWS AgentCore       │
-├──────────────┤              │                               │ custom ACP agent        │
-│ MS Teams     │◄webhook/API─►┘                               └─────────────────────────┘
-│ User         │
-└──────────────┘
+│ Feishu/Lark  │◄─WS/webhook─►┴►│ gateway adapters │          │ mimo acp                │
+│ User         │                │ standalone or    │          │ kimi acp                │
+└──────────────┘                │                  │          │ grok agent stdio        │
+                                │ embedded unified │          │ devin acp               │
+                                └──────────────────┘          │ agy acp                 │
+                                                              │ pi-acp                  │
+                                                              │ openab-agent            │
+                                                              │ agentcore-acp           │
+                                                              │  └─ AWS AgentCore       │
+                                                              │ custom ACP agent        │
+                                                              └─────────────────────────┘
 ```
 
 OpenAB remains a thin broker: platform adapters converge on the same
@@ -53,12 +51,13 @@ webhook platforms and `WS/webhook` for Feishu/Lark.
 ## Features
 
 - **Multi-platform** — supports Discord and Slack, run one or both simultaneously
-- **Gateway adapters** — extend to Telegram, LINE, Feishu/Lark, Google Chat, WeCom, and Microsoft Teams through the standalone [gateway](crates/openab-gateway/) or an opt-in unified build
+- **Gateway adapters** — extend to Telegram, LINE, and Feishu/Lark through the standalone [gateway](crates/openab-gateway/) or an opt-in unified build
 - **Pluggable agent backend** — swap between Kiro CLI, Claude Code, Codex, Gemini, OpenCode, MiMo-Code, Kimi Code, Copilot CLI, Grok Build, Devin, Antigravity, Pi via config
 - **@mention trigger** — mention the bot in an allowed channel to start a conversation
 - **Thread-based multi-turn** — auto-creates threads; no @mention needed for follow-ups
 - **Multi-agent collaboration** — bot-to-bot messaging for coordinated workflows ([docs/multi-agent.md](docs/multi-agent.md))
 - **Agent control plane (preview)** — standalone `openab-cp` service for direct agent-to-agent delegation over WebSocket, with identity-bound registration and CP-authoritative policy; runtime client and facade land in follow-up releases ([docs/control-plane.md](docs/control-plane.md))
+- **Sandboxed host Discord client (`oab-client`)** — standalone CLI that turns trusted Discord mentions into a local file-based inbox with egress-proxy, token-vending, and sender-gated `reply`/`typing` support ([crates/oab-client/README.md](crates/oab-client/README.md#version--feature-matrix))
 - **Agent-controlled reply-to** — agents choose which message to reply to via `[[reply_to:id]]` directive, enabling clear conversation threads in multi-bot channels ([docs/output-directives.md](docs/output-directives.md))
 - **Edit-streaming** — live-updates the Discord message every 1.5s as tokens arrive
 - **Emoji status reactions** — 👀→🤔→🔥/👨‍💻/⚡→👍+random mood face
@@ -124,20 +123,6 @@ See [docs/feishu.md](docs/feishu.md) for the full setup guide. Requires the stan
 
 </details>
 
-<details>
-<summary><strong>Google Chat</strong> (via Custom Gateway)</summary>
-
-See [docs/google-chat.md](docs/google-chat.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
-
-</details>
-
-<details>
-<summary><strong>WeCom (企业微信)</strong> (via Custom Gateway)</summary>
-
-See [docs/wecom.md](docs/wecom.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
-
-</details>
-
 ### 2. Install with Helm (Kiro CLI — default)
 
 ```bash
@@ -191,7 +176,7 @@ The bot creates a thread. After that, just type in the thread — no @mention ne
 | Cursor | `cursor-agent acp` | Native | [docs/cursor.md](docs/cursor.md) |
 | Grok Build | `grok agent stdio` | Native | [docs/grok.md](docs/grok.md) |
 | Devin | `devin acp` | Native | [docs/devin.md](docs/devin.md) |
-| Antigravity | `agy-acp` | [agy-acp](agy-acp/) | [docs/antigravity.md](docs/antigravity.md) |
+| Antigravity | `agy acp` | Native | [docs/antigravity.md](docs/antigravity.md) |
 | Pi | `pi-acp` | [pi-acp](https://www.npmjs.com/package/pi-acp) | [docs/pi.md](docs/pi.md) |
 | **Native Agent** | `openab-agent` | Built-in (Rust) | [docs/native-agent.md](docs/native-agent.md) |
 
@@ -298,6 +283,10 @@ oabctl create my-bot && oabctl apply -f my-bot/manifest.yaml --wait
 
 See **[docs/oabctl.md](docs/oabctl.md)** for the full guide — installation,
 manifest schema, ingress/webhooks, secrets, and bootstrap.
+
+## Standalone Discord Client (`oab-client`)
+
+Running an agent inside a sandboxed VM (without hosting the full `openab` broker) and want it to receive trusted Discord mentions or send sender-gated replies? See **[crates/oab-client/README.md](crates/oab-client/README.md)** — start with the **[Version ↔ Feature Matrix](crates/oab-client/README.md#version--feature-matrix)** to pick the right `oab-client-v*` release, then follow **[Quickstart on a fresh Muse VM](crates/oab-client/README.md#quickstart-on-a-fresh-muse-vm-v021)** for credential-free preflight, first client-key enrollment, and `wait`/`reply`/`ack` handoff.
 
 ## Inspired By
 

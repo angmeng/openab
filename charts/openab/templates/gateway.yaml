@@ -5,7 +5,6 @@
 {{- $d := dict "ctx" $ "agent" (printf "%s-gateway" $name) "cfg" $gwCfg }}
 {{- $agentD := dict "ctx" $ "agent" $name "cfg" $cfg }}
 {{- $gatewaySvcAcct := (($cfg.gateway).serviceAccountName) }}
-{{- $hasTeams := and (($cfg.gateway).teams).appId (($cfg.gateway).teams).appSecret }}
 {{- $hasTelegram := (($cfg.gateway).telegram).botToken }}
 {{- $hasLine := (($cfg.gateway).line).channelSecret }}
 ---
@@ -88,31 +87,6 @@ spec:
                   key: line-channel-access-token
             {{- end }}
             {{- end }}
-            {{- if $hasTeams }}
-            - name: TEAMS_APP_ID
-              value: {{ ($cfg.gateway).teams.appId | quote }}
-            - name: TEAMS_APP_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: teams-app-secret
-            {{- if ($cfg.gateway).teams.oauthEndpoint }}
-            - name: TEAMS_OAUTH_ENDPOINT
-              value: {{ ($cfg.gateway).teams.oauthEndpoint | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.openidMetadata }}
-            - name: TEAMS_OPENID_METADATA
-              value: {{ ($cfg.gateway).teams.openidMetadata | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.allowedTenants }}
-            - name: TEAMS_ALLOWED_TENANTS
-              value: {{ ($cfg.gateway).teams.allowedTenants | join "," | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.webhookPath }}
-            - name: TEAMS_WEBHOOK_PATH
-              value: {{ ($cfg.gateway).teams.webhookPath | quote }}
-            {{- end }}
-            {{- end }}
             {{- $hasFeishu := and (($cfg.gateway).feishu).appId (($cfg.gateway).feishu).appSecret }}
             {{- if $hasFeishu }}
             - name: FEISHU_APP_ID
@@ -159,73 +133,6 @@ spec:
             {{- if not (($cfg.gateway).feishu).requireMention }}
             - name: FEISHU_REQUIRE_MENTION
               value: "false"
-            {{- end }}
-            {{- end }}
-            {{- $hasGoogleChat := or (($cfg.gateway).googleChat).saKeyJson (($cfg.gateway).googleChat).accessToken (($cfg.gateway).googleChat).audience (($cfg.gateway).googleChat).useAdc }}
-            {{- if $hasGoogleChat }}
-            - name: GOOGLE_CHAT_ENABLED
-              value: "true"
-            {{- if (($cfg.gateway).googleChat).useAdc }}
-            - name: GOOGLE_CHAT_USE_ADC
-              value: "true"
-            - name: GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT
-              value: {{ required "gateway.googleChat.adcTargetServiceAccount is required when useAdc=true" (($cfg.gateway).googleChat).adcTargetServiceAccount | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).googleChat).audience }}
-            - name: GOOGLE_CHAT_AUDIENCE
-              value: {{ ($cfg.gateway).googleChat.audience | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).googleChat).saKeyJson }}
-            - name: GOOGLE_CHAT_SA_KEY_JSON
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: google-chat-sa-key-json
-            {{- end }}
-            {{- if (($cfg.gateway).googleChat).accessToken }}
-            - name: GOOGLE_CHAT_ACCESS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: google-chat-access-token
-            {{- end }}
-            {{- if (($cfg.gateway).googleChat).webhookPath }}
-            - name: GOOGLE_CHAT_WEBHOOK_PATH
-              value: {{ ($cfg.gateway).googleChat.webhookPath | quote }}
-            {{- end }}
-            {{- end }}
-            {{- $hasWecom := and (($cfg.gateway).wecom).corpId (($cfg.gateway).wecom).agentId (($cfg.gateway).wecom).secret (($cfg.gateway).wecom).token (($cfg.gateway).wecom).encodingAesKey }}
-            {{- if $hasWecom }}
-            - name: WECOM_CORP_ID
-              value: {{ ($cfg.gateway).wecom.corpId | quote }}
-            - name: WECOM_AGENT_ID
-              value: {{ ($cfg.gateway).wecom.agentId | quote }}
-            - name: WECOM_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-secret
-            - name: WECOM_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-token
-            - name: WECOM_ENCODING_AES_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-encoding-aes-key
-            {{- if (($cfg.gateway).wecom).webhookPath }}
-            - name: WECOM_WEBHOOK_PATH
-              value: {{ ($cfg.gateway).wecom.webhookPath | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).wecom).streamingEnabled }}
-            - name: WECOM_STREAMING_ENABLED
-              value: {{ ($cfg.gateway).wecom.streamingEnabled | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).wecom).debounceSecs }}
-            - name: WECOM_DEBOUNCE_SECS
-              value: {{ ($cfg.gateway).wecom.debounceSecs | quote }}
             {{- end }}
             {{- end }}
             - name: RUST_LOG

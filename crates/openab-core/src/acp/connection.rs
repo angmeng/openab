@@ -474,6 +474,7 @@ impl AcpConnection {
         working_dir: &str,
         env: &std::collections::HashMap<String, String>,
         inherit_env: &[String],
+        runtime_env: &std::collections::HashMap<String, String>,
     ) -> Result<Self> {
         info!(cmd = command, ?args, cwd = working_dir, "spawning agent");
 
@@ -548,6 +549,13 @@ impl AcpConnection {
         // explicit values take precedence.
         let (agent_env, inherited_keys) = build_agent_env(env, inherit_env);
         for (k, v) in &agent_env {
+            cmd.env(k, v);
+        }
+        // Variables openab sets for its own use (for example `OPENAB_THREAD_KEY`). They go in
+        // last, so neither `[agent].env` nor `inherit_env` can override them. They skip
+        // `expand_env`, since they are runtime values rather than operator config, and they stay
+        // out of the warning below, which is about what the operator configured.
+        for (k, v) in runtime_env {
             cmd.env(k, v);
         }
         if !agent_env.is_empty() {
@@ -1739,6 +1747,7 @@ mod workflow_meta_tests {
             "/tmp",
             &HashMap::new(),
             &[],
+            &HashMap::new(),
         )
         .await
         .expect("spawn mock agent");

@@ -5,6 +5,9 @@ on:
     - cron: '0 * * * *'  # hourly
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-rebase:
     runs-on: ubuntu-latest
@@ -12,7 +15,7 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const REBASE = 'needs-rebase';
@@ -30,6 +33,8 @@ jobs:
                 ...context.repo,
                 pull_number: pr.number
               });
+
+              if (detail.mergeable === null) continue;
 
               const hasRebase = detail.labels.some(l => l.name === REBASE);
               const conflicting = detail.mergeable === false;
@@ -52,11 +57,6 @@ jobs:
                   issue_number: pr.number,
                   name: REBASE
                 }).catch(() => {});
-                await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: pr.number,
-                  name: CONTRIBUTOR
-                }).catch(() => {});
-                console.log(`#${pr.number} — removed ${REBASE} + ${CONTRIBUTOR}`);
+                console.log(`#${pr.number} — removed ${REBASE}`);
               }
             }

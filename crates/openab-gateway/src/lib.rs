@@ -60,21 +60,8 @@ pub struct AppState {
     /// Webhook mount path for LINE (env: `LINE_WEBHOOK_PATH`; config-first via
     /// `apply_line_config`, default `/webhook/line`).
     pub line_webhook_path: String,
-    #[cfg(feature = "teams")]
-    pub teams: Option<adapters::teams::TeamsAdapter>,
-    /// Webhook mount path for Teams (env: `TEAMS_WEBHOOK_PATH`; config-first
-    /// via `apply_teams_config`, default `/webhook/teams`).
-    pub teams_webhook_path: String,
-    pub teams_service_urls: Mutex<HashMap<String, (String, Instant)>>,
     #[cfg(feature = "feishu")]
     pub feishu: Option<adapters::feishu::FeishuAdapter>,
-    #[cfg(feature = "googlechat")]
-    pub google_chat: Option<adapters::googlechat::GoogleChatAdapter>,
-    /// Webhook mount path for Google Chat (env: `GOOGLE_CHAT_WEBHOOK_PATH`;
-    /// config-first via `apply_googlechat_config`, default `/webhook/googlechat`).
-    pub googlechat_webhook_path: String,
-    #[cfg(feature = "wecom")]
-    pub wecom: Option<adapters::wecom::WecomAdapter>,
     #[cfg(feature = "acp")]
     pub acp: Option<adapters::acp_server::AcpConfig>,
     #[cfg(feature = "acp")]
@@ -118,17 +105,8 @@ impl AppState {
             line_channel_secret: None,
             line_access_token: None,
             line_webhook_path: "/webhook/line".into(),
-            #[cfg(feature = "teams")]
-            teams: None,
-            teams_webhook_path: "/webhook/teams".into(),
-            teams_service_urls: Mutex::new(HashMap::new()),
             #[cfg(feature = "feishu")]
             feishu: None,
-            #[cfg(feature = "googlechat")]
-            google_chat: None,
-            googlechat_webhook_path: "/webhook/googlechat".into(),
-            #[cfg(feature = "wecom")]
-            wecom: None,
             #[cfg(feature = "acp")]
             acp: None,
             #[cfg(feature = "acp")]
@@ -173,41 +151,10 @@ impl AppState {
         let line_webhook_path =
             std::env::var("LINE_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/line".into());
 
-        // Teams
-        #[cfg(feature = "teams")]
-        let teams = adapters::teams::TeamsConfig::from_env().map(|config| {
-            info!("teams adapter configured");
-            adapters::teams::TeamsAdapter::new(config)
-        });
-        let teams_webhook_path =
-            std::env::var("TEAMS_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/teams".into());
-
         // Feishu
         #[cfg(feature = "feishu")]
         let feishu = adapters::feishu::FeishuConfig::from_env()
             .map(adapters::feishu::FeishuAdapter::new);
-
-        // Google Chat
-        #[cfg(feature = "googlechat")]
-        let google_chat = {
-            let enabled = std::env::var("GOOGLE_CHAT_ENABLED")
-                .map(|v| v == "true" || v == "1")
-                .unwrap_or(false);
-            if enabled {
-                Some(adapters::googlechat::GoogleChatAdapter::from_parts(
-                    adapters::googlechat::GoogleChatParts::from_env(),
-                ))
-            } else {
-                None
-            }
-        };
-        let googlechat_webhook_path = std::env::var("GOOGLE_CHAT_WEBHOOK_PATH")
-            .unwrap_or_else(|_| "/webhook/googlechat".into());
-
-        // WeCom
-        #[cfg(feature = "wecom")]
-        let wecom = adapters::wecom::WecomConfig::from_env()
-            .map(adapters::wecom::WecomAdapter::new);
 
         // ACP Server
         #[cfg(feature = "acp")]
@@ -237,17 +184,8 @@ impl AppState {
             line_channel_secret,
             line_access_token,
             line_webhook_path,
-            #[cfg(feature = "teams")]
-            teams,
-            teams_webhook_path,
-            teams_service_urls: Mutex::new(HashMap::new()),
             #[cfg(feature = "feishu")]
             feishu,
-            #[cfg(feature = "googlechat")]
-            google_chat,
-            googlechat_webhook_path,
-            #[cfg(feature = "wecom")]
-            wecom,
             #[cfg(feature = "acp")]
             acp,
             #[cfg(feature = "acp")]
@@ -284,10 +222,7 @@ impl AppState {
     ///
     /// Call this once at startup **after** all config overrides are applied
     /// (e.g. after `apply_telegram_config`), so a config-supplied secret is not
-    /// falsely reported as missing. WeCom and MS Teams are intentionally
-    /// omitted: their adapters treat the L1 secret as a construction
-    /// precondition (`from_env` returns `None` without it) and verify every
-    /// request, so they cannot be active-but-unconfigured.
+    /// falsely reported as missing.
     #[cfg_attr(not(feature = "feishu"), allow(unused_variables))]
     pub fn warn_unenforceable_l1(&self, feishu_webhook_route_mounted: bool) {
         use tracing::warn;
@@ -351,21 +286,47 @@ impl AppState {
                 .unwrap_or(false),
             "set FEISHU_ENCRYPT_KEY",
         ));
-        #[cfg(feature = "googlechat")]
-        checks.push((
-            "googlechat",
-            self.google_chat.is_some(),
-            self.google_chat
-                .as_ref()
-                .map(|a| a.jwt_verifier.is_some())
-                .unwrap_or(false),
-            "set GOOGLE_CHAT_AUDIENCE",
-        ));
         checks
             .into_iter()
             .filter(|(_, active, l1_configured, _)| l1_unenforceable(*active, *l1_configured))
             .map(|(platform, _, _, hint)| (platform, hint))
             .collect()
+    }
+
+    /// Sunset deprecation notice (#1797): return the deprecated adapter names
+    /// that are currently enabled so startup callers can emit a clear warning.
+    ///
+    /// Separated from [`AppState::warn_deprecated_adapters`] so the check is
+    /// directly unit-testable.
+    pub fn deprecated_adapters_enabled(&self) -> Vec<&'static str> {
+        #[allow(unused_mut)]
+        let mut enabled = Vec::new();
+        #[cfg(feature = "feishu")]
+        if self.feishu.is_some() {
+            enabled.push("feishu");
+        }
+        enabled
+    }
+
+    /// Format the startup deprecation warning message for an adapter slated for
+    /// removal in 0.11.0 (#1797).
+    pub fn deprecated_adapter_warning(adapter: &str) -> String {
+        format!(
+            "{adapter} adapter is deprecated and will be removed in 0.11.0. \
+             It continues to work unchanged through the final 0.10.x patch release. \
+             See https://github.com/openabdev/openab/issues/1797."
+        )
+    }
+
+    /// Log a startup `tracing::warn!` for each deprecated adapter that is
+    /// currently enabled (#1797). Call once at startup **after** all config
+    /// overrides are applied so disabled adapters do not trigger warnings.
+    pub fn warn_deprecated_adapters(&self) {
+        use tracing::warn;
+        for adapter in self.deprecated_adapters_enabled() {
+            let msg = Self::deprecated_adapter_warning(adapter);
+            warn!(adapter, "{msg}");
+        }
     }
 
     /// Apply resolved `[telegram]` config values, overriding the env-derived
@@ -393,8 +354,7 @@ impl AppState {
     /// Apply resolved `[lineworks]` config values, rebuilding the adapter
     /// through the same `from_reader` validation as env-only construction —
     /// an incomplete section resolves to no adapter, matching env-only
-    /// semantics. Same crate-boundary pattern as
-    /// [`AppState::apply_wecom_config`].
+    /// semantics.
     #[cfg(feature = "lineworks")]
     pub fn apply_lineworks_config(&mut self, cfg: GatewayLineWorksConfig) {
         self.lineworks = adapters::lineworks::LineWorksConfig::from_reader(|k| match k {
@@ -413,71 +373,6 @@ impl AppState {
             _ => None,
         })
         .map(|config| Arc::new(adapters::lineworks::LineWorksAdapter::new(config)));
-    }
-
-    /// Apply resolved `[wecom]` config values (#1378), rebuilding the WeCom
-    /// adapter from them. Reuses the adapter's `from_reader` construction so
-    /// the exact same validation applies (all five credentials mandatory,
-    /// numeric agent_id, 43-char AES key) — an incomplete section resolves to
-    /// no adapter, matching env-only semantics.
-    #[cfg(feature = "wecom")]
-    pub fn apply_wecom_config(&mut self, cfg: GatewayWecomConfig) {
-        let streaming = if cfg.streaming_enabled { "true" } else { "false" }.to_string();
-        let debounce = cfg.debounce_secs.to_string();
-        self.wecom = adapters::wecom::WecomConfig::from_reader(|k| match k {
-            "WECOM_CORP_ID" => cfg.corp_id.clone(),
-            "WECOM_SECRET" => cfg.secret.clone(),
-            "WECOM_TOKEN" => cfg.token.clone(),
-            "WECOM_ENCODING_AES_KEY" => cfg.encoding_aes_key.clone(),
-            "WECOM_AGENT_ID" => cfg.agent_id.clone(),
-            "WECOM_WEBHOOK_PATH" => Some(cfg.webhook_path.clone()),
-            "WECOM_STREAMING_ENABLED" => Some(streaming.clone()),
-            "WECOM_DEBOUNCE_SECS" => Some(debounce.clone()),
-            _ => None,
-        })
-        .map(adapters::wecom::WecomAdapter::new);
-    }
-
-    /// Apply resolved `[googlechat]` config values (#1379), rebuilding the
-    /// adapter from them via the same `from_parts` construction as env-only
-    /// startup. Call before [`AppState::warn_unenforceable_l1`] so a
-    /// config-supplied `audience` (JWT verifier) is not falsely flagged.
-    #[cfg(feature = "googlechat")]
-    pub fn apply_googlechat_config(&mut self, cfg: GatewayGoogleChatConfig) {
-        self.googlechat_webhook_path = cfg.webhook_path;
-        self.google_chat = if cfg.enabled {
-            Some(adapters::googlechat::GoogleChatAdapter::from_parts(
-                adapters::googlechat::GoogleChatParts {
-                    sa_key_json: cfg.sa_key_json,
-                    sa_key_file: cfg.sa_key_file,
-                    access_token: cfg.access_token,
-                    audience: cfg.audience,
-                    use_adc: cfg.use_adc,
-                    adc_target_service_account: cfg.adc_target_service_account,
-                },
-            ))
-        } else {
-            None
-        };
-    }
-
-    /// Apply resolved `[teams]` config values (#1380), rebuilding the adapter
-    /// through the same `from_reader` construction as env-only startup
-    /// (app_id + app_secret mandatory; incomplete section disables the
-    /// adapter, matching env-only semantics).
-    #[cfg(feature = "teams")]
-    pub fn apply_teams_config(&mut self, cfg: GatewayTeamsConfig) {
-        self.teams_webhook_path = cfg.webhook_path;
-        let tenants = cfg.allowed_tenants.join(",");
-        self.teams = adapters::teams::TeamsConfig::from_reader(|k| match k {
-            "TEAMS_APP_ID" => cfg.app_id.clone(),
-            "TEAMS_APP_SECRET" => cfg.app_secret.clone(),
-            "TEAMS_OAUTH_ENDPOINT" => Some(cfg.oauth_endpoint.clone()),
-            "TEAMS_OPENID_METADATA" => Some(cfg.openid_metadata.clone()),
-            "TEAMS_ALLOWED_TENANTS" => Some(tenants.clone()),
-            _ => None,
-        })
-        .map(adapters::teams::TeamsAdapter::new);
     }
 
     /// Apply resolved `[feishu]` config values (#1377), rebuilding the
@@ -529,47 +424,6 @@ pub struct GatewayLineWorksConfig {
     pub bot_name: Option<String>,
     pub rich_messages: bool,
     pub ack_message: Option<String>,
-}
-
-/// Parameter object for passing resolved WeCom config across the crate
-/// boundary without introducing a dependency on `openab-core` (#1378).
-/// Fields are the fully resolved (config → env → default) values.
-#[derive(Debug, Clone)]
-pub struct GatewayWecomConfig {
-    pub corp_id: Option<String>,
-    pub secret: Option<String>,
-    pub token: Option<String>,
-    pub encoding_aes_key: Option<String>,
-    pub agent_id: Option<String>,
-    pub webhook_path: String,
-    pub streaming_enabled: bool,
-    pub debounce_secs: u64,
-}
-
-/// Parameter object for passing resolved Google Chat config across the crate
-/// boundary without introducing a dependency on `openab-core` (#1379).
-#[derive(Debug, Clone)]
-pub struct GatewayGoogleChatConfig {
-    pub enabled: bool,
-    pub sa_key_json: Option<String>,
-    pub sa_key_file: Option<String>,
-    pub access_token: Option<String>,
-    pub audience: Option<String>,
-    pub use_adc: bool,
-    pub adc_target_service_account: Option<String>,
-    pub webhook_path: String,
-}
-
-/// Parameter object for passing resolved Teams config across the crate
-/// boundary without introducing a dependency on `openab-core` (#1380).
-#[derive(Debug, Clone)]
-pub struct GatewayTeamsConfig {
-    pub app_id: Option<String>,
-    pub app_secret: Option<String>,
-    pub allowed_tenants: Vec<String>,
-    pub oauth_endpoint: String,
-    pub openid_metadata: String,
-    pub webhook_path: String,
 }
 
 /// Parameter object for passing resolved Feishu config across the crate
@@ -676,23 +530,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     #[cfg(not(feature = "line"))]
     let line_webhook_path = "/webhook/line".to_string();
 
-    // Teams adapter
-    #[cfg(feature = "teams")]
-    let teams = adapters::teams::TeamsConfig::from_env().map(|config| {
-        info!("teams adapter enabled");
-        adapters::teams::TeamsAdapter::new(config)
-    });
-    #[cfg(not(feature = "teams"))]
-    let teams: Option<()> = None;
-
-    let teams_webhook_path =
-        std::env::var("TEAMS_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/teams".into());
-    #[cfg(feature = "teams")]
-    if teams.is_some() {
-        info!(path = %teams_webhook_path, "teams webhook registered");
-        app = app.route(&teams_webhook_path, post(adapters::teams::webhook));
-    }
-
     // Feishu adapter
     #[cfg(feature = "feishu")]
     let feishu_config = adapters::feishu::FeishuConfig::from_env();
@@ -738,49 +575,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         }
     }
 
-    // Google Chat adapter
-    #[cfg(feature = "googlechat")]
-    let googlechat_webhook_path = std::env::var("GOOGLE_CHAT_WEBHOOK_PATH")
-        .unwrap_or_else(|_| "/webhook/googlechat".into());
-    #[cfg(feature = "googlechat")]
-    let google_chat = {
-        let enabled = std::env::var("GOOGLE_CHAT_ENABLED")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-        if enabled {
-            info!(path = %googlechat_webhook_path, "googlechat adapter enabled");
-            app = app.route(&googlechat_webhook_path, post(adapters::googlechat::webhook));
-            Some(adapters::googlechat::GoogleChatAdapter::from_parts(
-                adapters::googlechat::GoogleChatParts::from_env(),
-            ))
-        } else {
-            None
-        }
-    };
-    #[cfg(not(feature = "googlechat"))]
-    let google_chat: Option<()> = None;
-    #[cfg(not(feature = "googlechat"))]
-    let googlechat_webhook_path = "/webhook/googlechat".to_string();
-
-    // WeCom adapter
-    #[cfg(feature = "wecom")]
-    let wecom = adapters::wecom::WecomConfig::from_env().map(|config| {
-        let path = config.webhook_path.clone();
-        info!(path = %path, "wecom adapter enabled");
-        adapters::wecom::WecomAdapter::new(config)
-    });
-    #[cfg(feature = "wecom")]
-    if let Some(ref w) = wecom {
-        app = app
-            .route(
-                &w.config.webhook_path,
-                axum::routing::get(adapters::wecom::verify),
-            )
-            .route(&w.config.webhook_path, post(adapters::wecom::webhook));
-    }
-    #[cfg(not(feature = "wecom"))]
-    let wecom: Option<()> = None;
-
     // ACP server — extract once so the config and its reply registry share a
     // single from_env() result (a registry is only created when ACP is enabled).
     #[cfg(feature = "acp")]
@@ -822,17 +616,8 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         line_channel_secret,
         line_access_token,
         line_webhook_path,
-        #[cfg(feature = "teams")]
-        teams,
-        teams_webhook_path,
-        teams_service_urls: Mutex::new(HashMap::new()),
         #[cfg(feature = "feishu")]
         feishu,
-        #[cfg(feature = "googlechat")]
-        google_chat,
-        googlechat_webhook_path,
-        #[cfg(feature = "wecom")]
-        wecom,
         #[cfg(feature = "acp")]
         acp,
         #[cfg(feature = "acp")]
@@ -864,6 +649,9 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     #[cfg(not(feature = "feishu"))]
     let feishu_webhook_route_mounted = false;
     state.warn_unenforceable_l1(feishu_webhook_route_mounted);
+    // Required by #1797 (sunset notice for 0.10.x): do not remove while
+    // deprecated adapters remain in the build (tracked in #1790).
+    state.warn_deprecated_adapters();
 
     // Background: sweep expired reply tokens
     {
@@ -880,23 +668,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
                 let after = cache.len();
                 if before != after {
                     info!(removed = before - after, remaining = after, "reply token cache sweep");
-                }
-            }
-        });
-    }
-
-    // Background: cleanup stale Teams service_url entries (TTL: 4h)
-    {
-        let state_for_cleanup = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let mut urls = state_for_cleanup.teams_service_urls.lock().await;
-                let before = urls.len();
-                urls.retain(|_, (_, t)| t.elapsed().as_secs() < 4 * 3600);
-                let after = urls.len();
-                if before != after {
-                    info!(removed = before - after, remaining = after, "teams service_url cache cleanup");
                 }
             }
         });
@@ -952,25 +723,6 @@ async fn ws_handler(
         }
     }
     ws.on_upgrade(move |socket| handle_oab_connection(state, socket))
-}
-
-#[cfg(feature = "googlechat")]
-fn spawn_googlechat_reply(
-    state: Arc<AppState>,
-    reply: schema::GatewayReply,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Some(ref google_chat) = state.google_chat {
-            google_chat.handle_reply(&reply, &state.event_tx).await;
-        } else {
-            tracing::warn!("reply for googlechat but adapter not configured");
-            adapters::googlechat::emit_delivery_response(
-                &state.event_tx,
-                &reply.request_id,
-                Err("googlechat adapter is not configured".into()),
-            );
-        }
-    })
 }
 
 async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::WebSocket) {
@@ -1042,19 +794,6 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     warn!("reply for line but adapter not configured");
                                 }
                             }
-                            #[cfg(feature = "teams")]
-                            "teams" => {
-                                if let Some(ref teams) = state_for_recv.teams {
-                                    adapters::teams::handle_reply(
-                                        &reply,
-                                        teams,
-                                        &state_for_recv.teams_service_urls,
-                                    )
-                                    .await;
-                                } else {
-                                    warn!("reply for teams but adapter not configured");
-                                }
-                            }
                             #[cfg(feature = "feishu")]
                             "feishu" => {
                                 if let Some(ref feishu) = state_for_recv.feishu {
@@ -1066,25 +805,6 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     .await;
                                 } else {
                                     warn!("reply for feishu but adapter not configured");
-                                }
-                            }
-                            #[cfg(feature = "googlechat")]
-                            "googlechat" => {
-                                // Do not await delivery inline: core's ack timer is already
-                                // running, and the receive loop must keep draining replies.
-                                // Dropping the JoinHandle detaches the delivery task; its deadline
-                                // includes any wait for the adapter's delivery lock.
-                                std::mem::drop(spawn_googlechat_reply(
-                                    state_for_recv.clone(),
-                                    reply.clone(),
-                                ));
-                            }
-                            #[cfg(feature = "wecom")]
-                            "wecom" => {
-                                if let Some(ref wecom) = state_for_recv.wecom {
-                                    wecom.handle_reply(&reply, &state_for_recv.event_tx).await;
-                                } else {
-                                    warn!("reply for wecom but adapter not configured");
                                 }
                             }
                             #[cfg(feature = "acp")]
@@ -1127,51 +847,6 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
         _ = recv_task => {},
     }
     info!("OAB client disconnected");
-}
-
-#[cfg(all(test, feature = "googlechat"))]
-mod googlechat_dispatch_tests {
-    use super::{schema, spawn_googlechat_reply, AppState};
-    use std::sync::Arc;
-    use tokio::sync::broadcast;
-
-    #[tokio::test]
-    async fn missing_adapter_dispatch_emits_correlated_failure() {
-        let (event_tx, mut event_rx) = broadcast::channel::<String>(4);
-        let state = Arc::new(AppState::test_default(event_tx));
-        let reply = schema::GatewayReply {
-            schema: "openab.gateway.reply.v1".into(),
-            reply_to: "original".into(),
-            platform: "googlechat".into(),
-            channel: schema::ReplyChannel {
-                id: "spaces/TEST".into(),
-                thread_id: None,
-            },
-            content: schema::Content {
-                content_type: "text".into(),
-                text: "hello".into(),
-                attachments: vec![],
-            },
-            command: None,
-            request_id: Some("req_route_missing".into()),
-            quote_message_id: None,
-        };
-
-        spawn_googlechat_reply(state, reply).await.unwrap();
-
-        let response: schema::GatewayResponse = serde_json::from_str(
-            &event_rx
-                .try_recv()
-                .expect("missing adapter must emit a failure response"),
-        )
-        .unwrap();
-        assert_eq!(response.request_id, "req_route_missing");
-        assert!(!response.success);
-        assert_eq!(
-            response.error.as_deref(),
-            Some("googlechat adapter is not configured")
-        );
-    }
 }
 
 async fn health() -> &'static str {
@@ -1275,82 +950,6 @@ mod l1_audit_tests {
         assert!(s.feishu.is_none());
     }
 
-    #[cfg(feature = "teams")]
-    #[test]
-    fn apply_teams_config_requires_credentials() {
-        use super::GatewayTeamsConfig;
-        let mut s = state();
-        // Complete credentials → adapter built, path set.
-        s.apply_teams_config(GatewayTeamsConfig {
-            app_id: Some("app".into()),
-            app_secret: Some("sec".into()),
-            allowed_tenants: vec!["t1".into()],
-            oauth_endpoint: "https://x/token".into(),
-            openid_metadata: "https://x/oidc".into(),
-            webhook_path: "/hook/teams".into(),
-        });
-        assert!(s.teams.is_some());
-        assert_eq!(s.teams_webhook_path, "/hook/teams");
-
-        // Missing secret → adapter disabled (same as env-only semantics).
-        s.apply_teams_config(GatewayTeamsConfig {
-            app_id: Some("app".into()),
-            app_secret: None,
-            allowed_tenants: vec![],
-            oauth_endpoint: "https://x/token".into(),
-            openid_metadata: "https://x/oidc".into(),
-            webhook_path: "/hook/teams".into(),
-        });
-        assert!(s.teams.is_none());
-    }
-
-    #[cfg(feature = "googlechat")]
-    #[test]
-    fn apply_googlechat_config_builds_adapter_and_feeds_l1_warning() {
-        use super::GatewayGoogleChatConfig;
-        let mut s = state();
-        // Enabled without audience → adapter active, no JWT verifier → flagged.
-        s.apply_googlechat_config(GatewayGoogleChatConfig {
-            enabled: true,
-            sa_key_json: None,
-            sa_key_file: None,
-            access_token: Some("tok".into()),
-            audience: None,
-            use_adc: false,
-            adc_target_service_account: None,
-            webhook_path: "/hook/gc".into(),
-        });
-        assert!(s.google_chat.is_some());
-        assert_eq!(s.googlechat_webhook_path, "/hook/gc");
-        assert_eq!(flagged(&s), vec!["googlechat"]);
-
-        // Config-supplied audience builds the verifier → L1 satisfied.
-        s.apply_googlechat_config(GatewayGoogleChatConfig {
-            enabled: true,
-            sa_key_json: None,
-            sa_key_file: None,
-            access_token: Some("tok".into()),
-            audience: Some("aud".into()),
-            use_adc: false,
-            adc_target_service_account: None,
-            webhook_path: "/hook/gc".into(),
-        });
-        assert!(flagged(&s).is_empty());
-
-        // Disabled → adapter removed.
-        s.apply_googlechat_config(GatewayGoogleChatConfig {
-            enabled: false,
-            sa_key_json: None,
-            sa_key_file: None,
-            access_token: None,
-            audience: None,
-            use_adc: false,
-            adc_target_service_account: None,
-            webhook_path: "/hook/gc".into(),
-        });
-        assert!(s.google_chat.is_none());
-    }
-
     #[test]
     fn apply_line_config_overrides_env_state_and_feeds_l1_warning() {
         use super::GatewayLineConfig;
@@ -1370,6 +969,225 @@ mod l1_audit_tests {
         assert_eq!(s.line_webhook_path, "/hook/line");
         // Config-supplied secret satisfies the L1 startup check.
         assert!(flagged(&s).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod deprecation_warning_tests {
+    use super::AppState;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CapturedEvent {
+        level: Level,
+        adapter: Option<String>,
+        message: String,
+    }
+
+    #[derive(Default)]
+    struct EventFieldVisitor {
+        adapter: Option<String>,
+        message: Option<String>,
+    }
+
+    impl Visit for EventFieldVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            match field.name() {
+                "adapter" => self.adapter = Some(value.to_string()),
+                "message" => self.message = Some(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "adapter" => self.adapter = Some(format!("{value:?}").trim_matches('"').to_string()),
+                "message" => self.message = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
+    }
+
+    /// Minimal subscriber that records every event regardless of level so tests
+    /// can assert exact level (`WARN`), occurrence counts, and message body.
+    struct EventRecorder(Arc<Mutex<Vec<CapturedEvent>>>);
+
+    impl Subscriber for EventRecorder {
+        fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = EventFieldVisitor::default();
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                adapter: visitor.adapter,
+                message: visitor.message.unwrap_or_default(),
+            });
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    struct InterestCacheGuard;
+
+    impl Drop for InterestCacheGuard {
+        fn drop(&mut self) {
+            tracing::callsite::rebuild_interest_cache();
+        }
+    }
+
+    fn capture_deprecation_warnings(state: &AppState) -> Vec<CapturedEvent> {
+        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _interest_guard = InterestCacheGuard;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventRecorder(events.clone());
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        state.warn_deprecated_adapters();
+        let captured = events.lock().unwrap().clone();
+        captured
+    }
+
+    fn expected_deprecation_warning(adapter: &str) -> String {
+        format!(
+            "{adapter} adapter is deprecated and will be removed in 0.11.0. \
+             It continues to work unchanged through the final 0.10.x patch release. \
+             See https://github.com/openabdev/openab/issues/1797."
+        )
+    }
+
+    fn assert_exact_deprecation_warnings(events: &[CapturedEvent], expected_adapters: &[&str]) {
+        assert_eq!(
+            events.len(),
+            expected_adapters.len(),
+            "expected {} warning(s), got {}: {events:?}",
+            expected_adapters.len(),
+            events.len()
+        );
+        for adapter in expected_adapters {
+            let expected_msg = expected_deprecation_warning(adapter);
+            assert_eq!(
+                AppState::deprecated_adapter_warning(adapter),
+                expected_msg,
+                "deprecated_adapter_warning diverged from #1797 spec string for {adapter}"
+            );
+            let matches: Vec<&CapturedEvent> = events
+                .iter()
+                .filter(|e| e.adapter.as_deref() == Some(*adapter))
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly 1 warning for {adapter}, got {}: {events:?}",
+                matches.len()
+            );
+            let event = matches[0];
+            assert_eq!(
+                event.level,
+                Level::WARN,
+                "expected WARN level for {adapter}, got {:?}: {event:?}",
+                event.level
+            );
+            assert_eq!(
+                event.message, expected_msg,
+                "unexpected warning message body for {adapter}"
+            );
+        }
+    }
+
+    fn state() -> AppState {
+        let (tx, _rx) = broadcast::channel(4);
+        AppState::test_default(tx)
+    }
+
+    #[cfg(feature = "feishu")]
+    fn enable_feishu(s: &mut AppState) {
+        let mut pairs = std::collections::HashMap::new();
+        pairs.insert("FEISHU_APP_ID".to_string(), "cli_x".to_string());
+        pairs.insert("FEISHU_APP_SECRET".to_string(), "sec".to_string());
+        s.apply_feishu_config(super::GatewayFeishuConfig { pairs });
+    }
+
+    #[cfg(feature = "feishu")]
+    fn disable_feishu(s: &mut AppState) {
+        s.apply_feishu_config(super::GatewayFeishuConfig {
+            pairs: std::collections::HashMap::new(),
+        });
+    }
+
+    #[test]
+    fn no_warning_when_no_deprecated_adapters_enabled() {
+        let s = state();
+        assert!(s.deprecated_adapters_enabled().is_empty());
+        let events = capture_deprecation_warnings(&s);
+        assert!(
+            events.is_empty(),
+            "expected no deprecation warnings when all adapters are disabled, got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn warning_message_matches_1797_spec() {
+        for adapter in ["feishu"] {
+            assert_eq!(
+                AppState::deprecated_adapter_warning(adapter),
+                expected_deprecation_warning(adapter),
+                "deprecated_adapter_warning diverged from #1797 spec string for {adapter}"
+            );
+        }
+    }
+
+    #[cfg(feature = "feishu")]
+    #[test]
+    fn feishu_emits_deprecation_warning_only_when_enabled() {
+        let mut s = state();
+        enable_feishu(&mut s);
+        assert_eq!(s.deprecated_adapters_enabled(), vec!["feishu"]);
+        let events = capture_deprecation_warnings(&s);
+        assert_exact_deprecation_warnings(&events, &["feishu"]);
+    }
+
+    #[cfg(feature = "feishu")]
+    #[test]
+    fn config_override_disabling_adapter_suppresses_warning() {
+        let mut s = state();
+        #[cfg(feature = "feishu")]
+        {
+            enable_feishu(&mut s);
+            disable_feishu(&mut s);
+        }
+        assert!(
+            s.deprecated_adapters_enabled().is_empty(),
+            "expected all adapters cleared after override disable, got: {:?}",
+            s.deprecated_adapters_enabled()
+        );
+        let events = capture_deprecation_warnings(&s);
+        assert!(
+            events.is_empty(),
+            "expected zero warnings after override disable, got: {events:?}"
+        );
     }
 }
 

@@ -106,7 +106,7 @@ jobs:
           echo "Building: $SELECTED"
 
   # ---------------------------------------------------------------------------
-  # Compile openab (and openab-agent, agy-acp) once per architecture.
+  # Compile openab (and openab-agent) once per architecture.
   # Identical to pre-beta-build.yml — the openab binary is built from main; only
   # the agent CLI layer is freshened. Uploads binaries as artifacts.
   # ---------------------------------------------------------------------------
@@ -122,13 +122,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
 
       - name: Cache cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -144,20 +144,14 @@ jobs:
       - name: Build openab-agent
         run: cd openab-agent && printf '\n[workspace]\n' >> Cargo.toml && cargo build --release
 
-      # agy-acp/Cargo.toml already declares [workspace] permanently, so no runtime
-      # injection is needed here — unlike openab-agent above.
-      - name: Build agy-acp
-        run: cd agy-acp && cargo build --release
-
       - name: Collect binaries
         run: |
           mkdir -p bins
           cp target/release/openab bins/
           cp openab-agent/target/release/openab-agent bins/
-          cp agy-acp/target/release/agy-acp bins/
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-bins-${{ matrix.platform.arch }}
           path: bins/
@@ -336,7 +330,7 @@ jobs:
           printf '%s\n' "$REPORT" > resolved/report
 
       - name: Upload resolved build args
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-resolve-${{ matrix.variant }}
           path: resolved/*
@@ -366,11 +360,13 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download pre-built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-bins-${{ matrix.platform.arch }}
           path: bin
@@ -379,7 +375,7 @@ jobs:
         run: chmod +x bin/*
 
       - name: Download resolved build args
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-resolve-${{ matrix.variant }}
           path: resolved
@@ -395,9 +391,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Building $(cat resolved/report)"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.repository_owner }}
@@ -405,7 +401,7 @@ jobs:
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.package
@@ -421,6 +417,14 @@ jobs:
           # the compile stage via the bins= build context).
           no-cache: true
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Report installed Node.js version
         # Nightly floats the Node.js patch (NODE<n>_VERSION=<major>, see resolve).
@@ -460,7 +464,7 @@ jobs:
 
       - name: Upload installed Kiro version
         if: matrix.variant == 'kiro'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-kiro-version-${{ matrix.platform.arch }}
           path: /tmp/kiro-versions/*
@@ -485,7 +489,7 @@ jobs:
           touch "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-digests-${{ matrix.variant }}-${{ matrix.platform.arch }}
           path: /tmp/digests/*
@@ -512,31 +516,33 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: /tmp/digests
           pattern: nightly-digests-${{ matrix.variant }}-*
           merge-multiple: true
 
       - name: Download resolved report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-resolve-${{ matrix.variant }}
           path: /tmp/resolved
 
       - name: Download installed Kiro versions
         if: matrix.variant == 'kiro'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: /tmp/kiro-versions
           pattern: nightly-kiro-version-*
@@ -570,6 +576,7 @@ jobs:
           echo "Kiro versions match: $AMD"
 
       - name: Create manifest and tag
+        id: merge
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
@@ -587,6 +594,13 @@ jobs:
 
           docker buildx imagetools create -t "$MOVING" -t "$IMMUTABLE" "${DIGESTS[@]}"
 
+          INDEX_DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMMUTABLE")
+          if [[ ! "$INDEX_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unexpected index digest for ${IMMUTABLE}: '${INDEX_DIGEST}'"
+            exit 1
+          fi
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
           {
             echo "### 📦 nightly \`${VARIANT}\`"
             echo
@@ -599,3 +613,11 @@ jobs:
             echo
             echo "Drop-in image tracking the vendor's latest CLI. No compatibility guarantee."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest multi-arch index provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
