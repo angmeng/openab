@@ -953,6 +953,36 @@ impl SlackAdapter {
         ))
     }
 
+    /// True when `sender` and this bot are the only posters in the thread.
+    /// Fetched on every call: unlike participation, "only two of us" can stop
+    /// being true. Fail-closed on API error and on threads too long for one page.
+    async fn is_solo_thread(&self, channel: &str, thread_ts: &str, sender: &str) -> bool {
+        if self.multibot_cache.is_multibot(&slack_thread_key(channel, thread_ts)) {
+            return false;
+        }
+        let Some(bot_id) = self.get_bot_user_id().await else {
+            return false;
+        };
+        match self
+            .api_get(
+                "conversations.replies",
+                &[
+                    ("channel", channel),
+                    ("ts", thread_ts),
+                    ("limit", "1000"),
+                    ("inclusive", "true"),
+                ],
+            )
+            .await
+        {
+            Ok(json) => thread_is_solo(&json, bot_id, sender),
+            Err(e) => {
+                warn!(channel, thread_ts, error = %e, "failed to fetch thread replies, requiring @mention");
+                false
+            }
+        }
+    }
+
     /// Insert a positive participation entry, enforcing cache bounds.
     async fn cache_participation(&self, channel: &str, thread_ts: &str) {
         let mut cache = self.participated_threads.lock().await;
@@ -962,6 +992,34 @@ impl SlackAdapter {
         );
         enforce_cache_bounds(&mut cache, self.session_ttl);
     }
+}
+
+/// Decide from a `conversations.replies` response whether the thread is a
+/// one-to-one conversation between `sender` and the bot. The bot must be
+/// involved (it posted, or the parent @mentions it) and every message must come
+/// from one of the two. A message without a `user` counts as a third party.
+fn thread_is_solo(json: &serde_json::Value, bot_id: &str, sender: &str) -> bool {
+    if json["has_more"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    let Some(messages) = json["messages"].as_array() else {
+        return false;
+    };
+    let involved = messages.iter().any(|m| m["user"].as_str() == Some(bot_id))
+        || messages
+            .first()
+            .and_then(|m| m["text"].as_str())
+            .is_some_and(|text| text_mentions_uid(text, bot_id));
+    involved
+        && messages
+            .iter()
+            .all(|m| m["user"].as_str().is_some_and(|u| u == bot_id || u == sender))
+}
+
+/// True if the text @mentions any user or group, or broadcasts (`@here`).
+/// The caller has already ruled out a mention of this bot.
+fn mentions_someone(text: &str) -> bool {
+    text.contains("<@") || text.contains("<!")
 }
 
 /// Qualify a Slack `thread_ts` with its parent `channel_id` (`<channel_id>:<thread_ts>`).
@@ -2011,6 +2069,23 @@ pub async fn run_slack_adapter(
                                                                 // and survives changes to the earlier dedup.
                                                                 if other_bot && !mentions_bot {
                                                                     debug!(channel_id, thread_ts, "multi-bot thread without @mention, ignoring");
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            AllowUsers::SoloOrMentions => {
+                                                                // A one-to-one thread is treated like a DM, so the
+                                                                // sender must be on the DM list (empty = nobody).
+                                                                if !has_thread
+                                                                    || !event_user_id.is_some_and(|u| dm_allowed_users.contains(u))
+                                                                {
+                                                                    continue;
+                                                                }
+                                                                let thread_ts = event["thread_ts"].as_str().unwrap_or("");
+                                                                let sender = event_user_id.unwrap_or("");
+                                                                if mentions_someone(msg_text)
+                                                                    || !adapter.is_solo_thread(channel_id, thread_ts, sender).await
+                                                                {
+                                                                    debug!(channel_id, thread_ts, "not a one-to-one thread, requiring @mention");
                                                                     continue;
                                                                 }
                                                             }
@@ -4151,6 +4226,45 @@ mod tests {
         let ttl = std::time::Duration::from_secs(300);
         let adapter = SlackAdapter::new("xoxb-test".into(), ttl, AllowBots::Mentions, true, crate::multibot_cache::MultibotCache::load("/dev/null".into()), true, HashSet::new(), HashSet::new(), None);
         assert!(adapter.renders_native_tables("slack"));
+    }
+
+    #[test]
+    fn solo_thread_requires_only_sender_and_bot() {
+        let msg = |u: &str, t: &str| serde_json::json!({"user": u, "text": t});
+        let thread = |m: Vec<serde_json::Value>| serde_json::json!({"messages": m});
+        let solo = |j: &serde_json::Value| thread_is_solo(j, "UBOT", "UOWNER");
+
+        assert!(solo(&thread(vec![msg("UOWNER", "<@UBOT> hi"), msg("UBOT", "yo"), msg("UOWNER", "more")])));
+        // Parent mentions the bot, which has not replied yet.
+        assert!(solo(&thread(vec![msg("UOWNER", "<@UBOT> hi"), msg("UOWNER", "more")])));
+        // Bot-started thread.
+        assert!(solo(&thread(vec![msg("UBOT", "report"), msg("UOWNER", "why?")])));
+
+        // Another human or another bot has posted.
+        assert!(!solo(&thread(vec![msg("UOWNER", "<@UBOT> hi"), msg("UBOT", "yo"), msg("UOTHER", "me too")])));
+        // Legacy bot message without a user id.
+        assert!(!solo(&thread(vec![msg("UBOT", "yo"), serde_json::json!({"bot_id": "B1", "text": "x"})])));
+        // Owner talking to themselves; bot never involved.
+        assert!(!solo(&thread(vec![msg("UOWNER", "note"), msg("UOWNER", "more")])));
+        // Truncated or malformed responses fail closed.
+        assert!(!solo(&serde_json::json!({"has_more": true, "messages": [msg("UBOT", "yo")]})));
+        assert!(!solo(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn mentions_someone_detects_users_groups_and_broadcasts() {
+        assert!(mentions_someone("<@UOTHER> look"));
+        assert!(mentions_someone("<!subteam^S1> look"));
+        assert!(mentions_someone("<!here>"));
+        assert!(!mentions_someone("see <https://example.com> and <#C1>"));
+    }
+
+    #[test]
+    fn solo_or_mentions_parses_from_config() {
+        for s in ["\"solo-or-mentions\"", "\"solo_or_mentions\""] {
+            let mode: AllowUsers = serde_json::from_str(s).unwrap();
+            assert_eq!(mode, AllowUsers::SoloOrMentions);
+        }
     }
 
     #[tokio::test]

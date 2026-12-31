@@ -986,7 +986,8 @@ impl EventHandler for Handler {
         // DMs are treated as implicit @mention (mirrors Slack behavior).
         if !is_mentioned && !is_dm {
             match self.allow_user_messages {
-                AllowUsers::Mentions => return,
+                // SoloOrMentions is Slack-only; fail closed to Mentions here.
+                AllowUsers::Mentions | AllowUsers::SoloOrMentions => return,
                 AllowUsers::Involved => {
                     if !in_thread {
                         return;
@@ -3461,7 +3462,7 @@ fn should_process_user_message(
         return true;
     }
     match mode {
-        AllowUsers::Mentions => false,
+        AllowUsers::Mentions | AllowUsers::SoloOrMentions => false,
         AllowUsers::Involved => in_thread && involved,
         AllowUsers::MultibotMentions => {
             if !in_thread || !involved {
@@ -3497,7 +3498,7 @@ fn should_process_reaction(
     targets_this_bot: bool,
 ) -> bool {
     match mode {
-        AllowUsers::Mentions => false,
+        AllowUsers::Mentions | AllowUsers::SoloOrMentions => false,
         AllowUsers::Involved => is_thread && bot_involved,
         AllowUsers::MultibotMentions => {
             if !is_thread || !bot_involved {

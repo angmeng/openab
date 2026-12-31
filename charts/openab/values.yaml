@@ -342,7 +342,7 @@ agents:
       allowBotMessages: "off"
       # trustedBotIds: Bot User IDs (U...) — find via Slack UI: click bot profile → Copy member ID
       trustedBotIds: []
-      # allowUserMessages: "multibot-mentions" (default) | "involved" | "mentions" | "owner-or-mentions"
+      # allowUserMessages: "multibot-mentions" (default) | "involved" | "mentions" | "owner-or-mentions" | "solo-or-mentions" (Slack)
       # "involved" = respond to thread follow-ups without @mention if bot has participated
       # "mentions" = always require @mention
       # "multibot-mentions" = same as "involved" in single-bot threads; require @mention
