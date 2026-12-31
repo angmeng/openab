@@ -577,6 +577,11 @@ fn default_max_batch_tokens() -> usize {
 ///   in the thread are ignored unless they @mention. Solves multi-human threads where
 ///   `Involved`/`MultibotMentions` would reply to everyone (those gate on other *bots*,
 ///   not other humans). 2026-06-03.
+/// - `SoloOrMentions` (Slack only): reply without @mention only in a thread where the
+///   sender and the bot are the only two posters, and only when the sender is listed in
+///   `dm_allowed_users` (a one-to-one thread is treated like a DM). An empty
+///   `dm_allowed_users` behaves as `Mentions`. As soon as any other human or bot posts,
+///   an @mention is required again. On Discord this behaves as `Mentions`. 2026-12-31.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AllowUsers {
     Involved,
@@ -584,6 +589,7 @@ pub enum AllowUsers {
     #[default]
     MultibotMentions,
     OwnerOrMentions,
+    SoloOrMentions,
 }
 
 impl<'de> Deserialize<'de> for AllowUsers {
@@ -594,9 +600,10 @@ impl<'de> Deserialize<'de> for AllowUsers {
             "mentions" => Ok(Self::Mentions),
             "multibot_mentions" => Ok(Self::MultibotMentions),
             "owner_or_mentions" => Ok(Self::OwnerOrMentions),
+            "solo_or_mentions" => Ok(Self::SoloOrMentions),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["involved", "mentions", "multibot-mentions", "owner-or-mentions"],
+                &["involved", "mentions", "multibot-mentions", "owner-or-mentions", "solo-or-mentions"],
             )),
         }
     }
